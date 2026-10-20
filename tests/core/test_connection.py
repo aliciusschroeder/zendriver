@@ -1,13 +1,15 @@
 import asyncio
 import json
 from collections.abc import AsyncIterator
-from typing import Any
+from typing import Any, Callable
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+import websockets
 
 import zendriver as zd
 from zendriver import cdp
+from zendriver.core.connection import Connection, Listener
 
 VERSION = {
     "protocolVersion": "1.3",
@@ -99,3 +101,91 @@ async def test_send_cancel_removes_pending_command(chrome: FakeChrome) -> None:
         await command
 
     assert chrome.connection.mapper == {}
+
+
+Command = dict[str, Any]
+
+
+class FakeWebSocket:
+    """Replies to every command with an empty result (``results[method]`` if
+    given), after the frames ``before_reply(command)`` returns and before those
+    ``after_reply(command)`` returns: a dict frame is sent as json, a str frame
+    as is, and an exception is raised from recv()."""
+
+    def __init__(
+        self,
+        results: dict[str, dict[str, Any]] | None = None,
+        before_reply: Callable[[Command], list[Any]] | None = None,
+        after_reply: Callable[[Command], list[Any]] | None = None,
+    ) -> None:
+        self.closed = False
+        self._results = results or {}
+        self._before_reply = before_reply
+        self._after_reply = after_reply
+        self._frames: asyncio.Queue[Any] = asyncio.Queue()
+
+    async def send(self, message: str) -> None:
+        command: Command = json.loads(message)
+        if self._before_reply is not None:
+            for frame in self._before_reply(command):
+                self._frames.put_nowait(frame)
+        reply = {
+            "id": command["id"],
+            "result": self._results.get(command["method"], {}),
+        }
+        if "sessionId" in command:
+            reply["sessionId"] = command["sessionId"]
+        self._frames.put_nowait(reply)
+        if self._after_reply is not None:
+            for frame in self._after_reply(command):
+                self._frames.put_nowait(frame)
+
+    async def recv(self) -> str:
+        frame = await self._frames.get()
+        if isinstance(frame, BaseException):
+            raise frame
+        return frame if isinstance(frame, str) else json.dumps(frame)
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+async def test_concurrent_sends_open_a_single_websocket(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    opened: list[FakeWebSocket] = []
+    listeners: list[Listener] = []
+
+    async def slow_connect(*args: Any, **kwargs: Any) -> FakeWebSocket:
+        await asyncio.sleep(0.05)
+        websocket = FakeWebSocket()
+        opened.append(websocket)
+        return websocket
+
+    listener_init = Listener.__init__
+
+    def tracking_listener_init(self: Listener, connection: Connection) -> None:
+        listener_init(self, connection)
+        listeners.append(self)
+
+    monkeypatch.setattr(websockets, "connect", slow_connect)
+    monkeypatch.setattr(Listener, "__init__", tracking_listener_init)
+
+    connection = Connection("ws://fake/devtools/browser/fake")
+    try:
+        await asyncio.wait_for(
+            asyncio.gather(
+                *(
+                    connection.send(zd.cdp.target.set_discover_targets(discover=True))
+                    for _ in range(5)
+                )
+            ),
+            timeout=5,
+        )
+
+        assert len(opened) == 1
+        assert len(listeners) == 1
+    finally:
+        await connection.aclose()
+
+    assert opened[0].closed

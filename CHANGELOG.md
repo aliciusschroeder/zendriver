@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fix concurrent commands on a connection that is not open yet each opening their own websocket. The extra websockets leaked, and commands sent on them never got a response, so those calls hung @aliciusschroeder
+
 ### Added
 
 ### Changed
