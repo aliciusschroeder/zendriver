@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fix `--disable-session-crashed-bubble` being passed to the browser twice @aliciusschroeder
+
 ### Added
 
 ### Changed
