@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fix `async with browser:` and `async with tab:` rebuilding an exception raised in the block instead of letting it propagate, which turned `json.JSONDecodeError`, `ExceptionGroup` and similar errors into `TypeError` and dropped `ProtocolException.code` @aliciusschroeder
+
 ### Added
 
 ### Changed
