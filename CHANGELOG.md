@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fix `tab(text=...)` running a CSS query and `tab(selector=...)` a text search: the two arguments were swapped @aliciusschroeder
+
 ### Added
 
 ### Changed
