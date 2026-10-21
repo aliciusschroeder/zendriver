@@ -1,13 +1,15 @@
 import asyncio
 import json
 from collections.abc import AsyncIterator
-from typing import Any
+from typing import Any, Callable
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+import websockets
 
 import zendriver as zd
 from zendriver import cdp
+from zendriver.core.connection import Connection
 
 VERSION = {
     "protocolVersion": "1.3",
@@ -99,3 +101,94 @@ async def test_send_cancel_removes_pending_command(chrome: FakeChrome) -> None:
         await command
 
     assert chrome.connection.mapper == {}
+
+
+Command = dict[str, Any]
+
+
+class FakeWebSocket:
+    """Replies to every command with an empty result (``results[method]`` if
+    given), after the frames ``before_reply(command)`` returns and before those
+    ``after_reply(command)`` returns: a dict frame is sent as json, a str frame
+    as is, and an exception is raised from recv()."""
+
+    def __init__(
+        self,
+        results: dict[str, dict[str, Any]] | None = None,
+        before_reply: Callable[[Command], list[Any]] | None = None,
+        after_reply: Callable[[Command], list[Any]] | None = None,
+    ) -> None:
+        self.closed = False
+        self._results = results or {}
+        self._before_reply = before_reply
+        self._after_reply = after_reply
+        self._frames: asyncio.Queue[Any] = asyncio.Queue()
+
+    async def send(self, message: str) -> None:
+        command: Command = json.loads(message)
+        if self._before_reply is not None:
+            for frame in self._before_reply(command):
+                self._frames.put_nowait(frame)
+        reply = {
+            "id": command["id"],
+            "result": self._results.get(command["method"], {}),
+        }
+        if "sessionId" in command:
+            reply["sessionId"] = command["sessionId"]
+        self._frames.put_nowait(reply)
+        if self._after_reply is not None:
+            for frame in self._after_reply(command):
+                self._frames.put_nowait(frame)
+
+    async def recv(self) -> str:
+        frame = await self._frames.get()
+        if isinstance(frame, BaseException):
+            raise frame
+        return frame if isinstance(frame, str) else json.dumps(frame)
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class RecordingWebSocket(FakeWebSocket):
+    """Also records the method of every command sent over it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.methods: list[str] = []
+
+    async def send(self, message: str) -> None:
+        self.methods.append(json.loads(message)["method"])
+        await super().send(message)
+
+
+async def test_send_drops_stale_domain_while_enabling_a_new_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    websocket = RecordingWebSocket()
+
+    async def connect(*args: Any, **kwargs: Any) -> RecordingWebSocket:
+        return websocket
+
+    monkeypatch.setattr(websockets, "connect", connect)
+
+    def handler(event: Any) -> None:
+        pass
+
+    connection = Connection("ws://fake/devtools/page/fake")
+    try:
+        connection.add_handler(zd.cdp.network.RequestWillBeSent, handler)
+        await asyncio.wait_for(connection.send(zd.cdp.page.bring_to_front()), 5)
+        assert connection.enabled_domains == [zd.cdp.network]
+
+        # network is now stale and page still has to be enabled: the nested
+        # Page.enable send drops network before the outer pass gets to it
+        connection.remove_handlers(zd.cdp.network.RequestWillBeSent, handler)
+        connection.add_handler(zd.cdp.page.LoadEventFired, handler)
+        websocket.methods.clear()
+        await asyncio.wait_for(connection.send(zd.cdp.page.bring_to_front()), 5)
+
+        assert websocket.methods == ["Page.enable", "Page.bringToFront"]
+        assert connection.enabled_domains == [zd.cdp.page]
+    finally:
+        await connection.aclose()

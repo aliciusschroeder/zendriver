@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fix sending a command raising `ValueError: list.remove(x): x not in list` when the handlers of one CDP domain were removed and a handler for another domain was added, as happens after an `expect_request` block @aliciusschroeder
+
 ### Added
 
 ### Changed
