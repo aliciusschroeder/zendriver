@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fix `expect_request` and `expect_response` mixing up requests when several matching requests start at once: `.request`, `.response` and `.response_body` now all belong to the first match @aliciusschroeder
+
 ### Added
 
 ### Changed
