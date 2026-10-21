@@ -839,6 +839,24 @@ class Browser:
 
         self._http = HTTPApi((self.config.host, self.config.port))
         util.get_registered_instances().add(self)
+        try:
+            await self._connect(connect_existing)
+        except BaseException:
+            # the caller never gets this instance when start() fails or is
+            # cancelled, so stop what was started here before re-raising
+            try:
+                if self.connection:
+                    # closing the connection first keeps stop() from sending
+                    # Browser.close, which would shut down a browser we only
+                    # attached to, and which a hung browser may never answer
+                    await self.connection.aclose()
+                await self.stop()
+            except Exception:
+                logger.warning("could not clean up after a failed start", exc_info=True)
+            raise
+        return self
+
+    async def _connect(self, connect_existing: bool) -> None:
         # try to connect immediately, then retry at the configured interval
         started = asyncio.get_running_loop().time()
         connected = await self.test_connection()
@@ -913,7 +931,6 @@ class Browser:
             await self._wait_for_initial_tab()
         if self.config.headless:
             await self._read_headless_user_agent()
-        return self
 
     async def _load_extensions(self) -> None:
         """branded chrome 137+ ignores ``--load-extension``, so load extensions over CDP as well."""

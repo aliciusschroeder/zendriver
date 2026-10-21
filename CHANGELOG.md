@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fix cancelling `zendriver.start()`, for example with `asyncio.wait_for`, or a failure after the browser was launched leaving the browser process running with its temporary profile. An existing browser that `start()` only attached to is left running @aliciusschroeder
+
 ### Added
 
 ### Changed
