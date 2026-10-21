@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fix elements with an attribute named like a `dict` method, such as `<br clear="all">`, breaking `Element.update()`, `repr()` and `Element.get()`: `ContraDict` keys no longer shadow its methods @aliciusschroeder
+
 ### Added
 
 ### Changed
