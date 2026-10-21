@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fix `Tab.wait_for_ready_state()` timing out when the page is already past the requested state, as the default `until="interactive"` did on a page that is already `complete` @aliciusschroeder
+
 ### Added
 
 ### Changed
