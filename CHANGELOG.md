@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fix `Browser.stop()` hanging on a browser that stopped responding, aborting when the browser crashed just before, and raising when called twice at once: it now always terminates the browser process and removes the temporary profile. The cleanup at exit for a browser that was never stopped explicitly no longer leaves the temporary profile behind under `asyncio.run` @aliciusschroeder
+
 ### Added
 
 ### Changed
