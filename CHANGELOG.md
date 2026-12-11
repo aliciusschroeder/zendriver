@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fix a cancellation that arrives together with the response to a command sent with a `timeout` being dropped before Python 3.12, so that the cancelled caller went on @aliciusschroeder
+
 ### Added
 
 ### Changed

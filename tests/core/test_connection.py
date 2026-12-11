@@ -99,3 +99,22 @@ async def test_send_cancel_removes_pending_command(chrome: FakeChrome) -> None:
         await command
 
     assert chrome.connection.mapper == {}
+
+
+async def test_send_with_timeout_keeps_a_cancel_that_arrives_with_the_response(
+    chrome: FakeChrome,
+) -> None:
+    command = asyncio.create_task(
+        chrome.connection.send(cdp.browser.get_version(), timeout=5)
+    )
+    sent_command = await chrome.get_command()
+
+    # the response arrives in the loop iteration in which the caller is
+    # cancelled. before python 3.12, asyncio.wait_for then returned the
+    # response instead, and the cancelled caller went on
+    chrome.connection.mapper[sent_command["id"]](id=sent_command["id"], result=VERSION)
+    command.cancel()
+    await asyncio.wait({command}, timeout=5)
+
+    assert command.cancelled(), command.exception() or command.result()
+    assert chrome.connection.mapper == {}
