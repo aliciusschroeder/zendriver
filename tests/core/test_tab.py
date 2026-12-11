@@ -1000,5 +1000,6 @@ async def test_send_raises_result_parse_error(browser: zd.Browser) -> None:
         result = yield {"method": "Browser.getVersion", "params": {}}
         return result["missing"]
 
-    with pytest.raises(KeyError, match="missing"):
+    with pytest.raises(ProtocolException, match="could not parse") as exc_info:
         await tab.send(get_missing_field(), timeout=5)
+    assert isinstance(exc_info.value.__cause__, KeyError)

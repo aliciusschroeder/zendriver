@@ -127,6 +127,7 @@ class Transaction(asyncio.Future[T], Generic[T]):
         if "error" in response:
             # set exception and bail out
             return self.set_exception(ProtocolException(response["error"]))
+        cause: Exception | None = None
         try:
             # try to parse the result according to the py cdp docs.
             self.__cdp_obj__.send(response["result"])
@@ -134,10 +135,14 @@ class Transaction(asyncio.Future[T], Generic[T]):
             # exception value holds the parsed response
             return self.set_result(e.value)
         except Exception as e:
-            return self.set_exception(e)
-        self.set_exception(
-            ProtocolException("could not parse the cdp response:\n%s" % response)
+            # e.g. a result from a newer chrome that the parser rejects. the command
+            # fails with a ProtocolException, like any other command that fails
+            cause = e
+        exception = ProtocolException(
+            "could not parse the cdp response:\n%s" % response
         )
+        exception.__cause__ = cause
+        self.set_exception(exception)
 
     def __repr__(self) -> str:
         success = False if (self.done() and self.has_exception) else True

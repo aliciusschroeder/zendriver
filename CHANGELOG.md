@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A command whose response cannot be parsed, for example a field or enum value from a newer Chrome than the bundled protocol, now raises `ProtocolException` with the parse error as its `__cause__`, instead of the parse error itself @aliciusschroeder
+
 ### Removed
 
 ## [0.20.1] - 2026-12-09

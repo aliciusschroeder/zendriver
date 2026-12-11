@@ -1,13 +1,15 @@
 import asyncio
 import json
 from collections.abc import AsyncIterator
-from typing import Any
+from typing import Any, Callable, Generator
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+import websockets
 
 import zendriver as zd
 from zendriver import cdp
+from zendriver.core.connection import Connection, ProtocolException
 
 VERSION = {
     "protocolVersion": "1.3",
@@ -99,3 +101,103 @@ async def test_send_cancel_removes_pending_command(chrome: FakeChrome) -> None:
         await command
 
     assert chrome.connection.mapper == {}
+
+
+Command = dict[str, Any]
+
+
+class FakeWebSocket:
+    """Replies to every command with an empty result (``results[method]`` if
+    given), after the frames ``before_reply(command)`` returns and before those
+    ``after_reply(command)`` returns: a dict frame is sent as json, a str frame
+    as is, and an exception is raised from recv()."""
+
+    def __init__(
+        self,
+        results: dict[str, dict[str, Any]] | None = None,
+        before_reply: Callable[[Command], list[Any]] | None = None,
+        after_reply: Callable[[Command], list[Any]] | None = None,
+    ) -> None:
+        self.closed = False
+        self._results = results or {}
+        self._before_reply = before_reply
+        self._after_reply = after_reply
+        self._frames: asyncio.Queue[Any] = asyncio.Queue()
+
+    async def send(self, message: str) -> None:
+        command: Command = json.loads(message)
+        if self._before_reply is not None:
+            for frame in self._before_reply(command):
+                self._frames.put_nowait(frame)
+        reply = {
+            "id": command["id"],
+            "result": self._results.get(command["method"], {}),
+        }
+        if "sessionId" in command:
+            reply["sessionId"] = command["sessionId"]
+        self._frames.put_nowait(reply)
+        if self._after_reply is not None:
+            for frame in self._after_reply(command):
+                self._frames.put_nowait(frame)
+
+    async def recv(self) -> str:
+        frame = await self._frames.get()
+        if isinstance(frame, BaseException):
+            raise frame
+        return frame if isinstance(frame, str) else json.dumps(frame)
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+def use_websocket(monkeypatch: pytest.MonkeyPatch, websocket: FakeWebSocket) -> None:
+    async def connect(*args: Any, **kwargs: Any) -> FakeWebSocket:
+        return websocket
+
+    monkeypatch.setattr(websockets, "connect", connect)
+
+
+def _custom_command_that_raises() -> Generator[Command, Command, Any]:
+    response = yield {"method": "Runtime.evaluate", "params": {"expression": "1"}}
+    return response["notThere"]
+
+
+def _custom_command_that_does_not_stop() -> Generator[Command, Command, Any]:
+    yield {"method": "Runtime.evaluate", "params": {"expression": "1"}}
+    yield {"method": "Runtime.evaluate", "params": {"expression": "2"}}
+
+
+@pytest.mark.parametrize(
+    "command, cause",
+    [
+        # the empty result of FakeWebSocket misses the key the parser requires
+        (zd.cdp.target.get_target_info, "KeyError('targetInfo')"),
+        (_custom_command_that_raises, "KeyError('notThere')"),
+        (_custom_command_that_does_not_stop, "None"),
+    ],
+    ids=["generated-parser", "custom-raises", "custom-does-not-stop"],
+)
+async def test_unparsable_response_fails_only_its_command(
+    monkeypatch: pytest.MonkeyPatch,
+    command: Callable[[], Generator[Command, Command, Any]],
+    cause: str,
+) -> None:
+    use_websocket(monkeypatch, FakeWebSocket())
+    connection = Connection("ws://fake/devtools/browser/fake")
+    try:
+        await connection.aopen()
+        listener = connection.listener
+        assert listener is not None
+
+        with pytest.raises(ProtocolException, match="could not parse") as exc_info:
+            await asyncio.wait_for(connection.send(command()), timeout=2)
+        assert repr(exc_info.value.__cause__) == cause
+
+        assert connection.listener is listener and listener.running
+        await asyncio.wait_for(
+            connection.send(zd.cdp.target.set_discover_targets(discover=True)),
+            timeout=2,
+        )
+
+    finally:
+        await connection.aclose()
