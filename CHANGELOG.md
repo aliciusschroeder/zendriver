@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fix an event handler that fails when it is called, or an unexpected error while reading the connection, stopping all further responses and events on that connection and its tabs. Pending commands now fail instead of hanging, and the next command starts reading again @aliciusschroeder
+
 ### Added
 
 ### Changed

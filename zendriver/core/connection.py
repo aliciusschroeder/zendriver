@@ -17,6 +17,7 @@ from typing import (
     Generator,
     List,
     Literal,
+    NamedTuple,
     Optional,
     TypeVar,
     Union,
@@ -195,6 +196,17 @@ class CantTouchThis(type):
         )
 
 
+class _ReceiveError(NamedTuple):
+    """
+    queued into a flat session's inbox when the reader of the websocket stopped on
+    an error, so that the session's commands that were waiting then fail behind the
+    responses already routed to it
+    """
+
+    exception: Exception
+    pending: list[int]
+
+
 class Connection(metaclass=CantTouchThis):
     websocket: websockets.asyncio.client.ClientConnection | None = None
     _target: cdp.target.TargetInfo | None
@@ -225,7 +237,7 @@ class Connection(metaclass=CantTouchThis):
         self.session_id: str | None = None
         self._session_parent: Connection | None = None
         self._sessions: dict[str, Connection] = {}
-        self._inbox: asyncio.Queue[dict[str, Any]] | None = None
+        self._inbox: asyncio.Queue[dict[str, Any] | _ReceiveError] | None = None
         self._attach_lock = asyncio.Lock()
         # handlers of zendriver itself, kept apart from the user's handlers so that
         # they neither show up in them nor go away with remove_handlers()
@@ -447,6 +459,16 @@ class Connection(metaclass=CantTouchThis):
         browser_connection = self._browser_connection
         if browser_connection is not None:
             await self._attach_session(browser_connection)
+            # the parent's listener reads the websocket for this session as well.
+            # restart it if it stopped, without an await in between, so that
+            # concurrent sends cannot start two readers
+            parent = self._session_parent
+            if (
+                parent is not None
+                and parent.websocket is not None
+                and (not parent.listener or not parent.listener.running)
+            ):
+                parent.listener = Listener(parent)
         elif self.websocket is None:
             try:
                 url, address = _get_connect_address(self.websocket_url)
@@ -955,10 +977,18 @@ class Connection(metaclass=CantTouchThis):
     async def _receive_message(self) -> dict[str, Any] | None:
         """
         returns the next message addressed to this connection, or None when
-        the received message was routed to one of the flat sessions instead
+        the received message was routed to one of the flat sessions instead,
+        or was a receive error handled here
         """
         if self._inbox is not None:
-            return await self._inbox.get()
+            queued = await self._inbox.get()
+            if isinstance(queued, _ReceiveError):
+                for tx_id in queued.pending:
+                    tx = self.mapper.pop(tx_id, None)
+                    if tx is not None and not tx.done():
+                        tx.set_exception(queued.exception)
+                return None
+            return queued
         if self.websocket is None:
             raise ValueError("no websocket connection")
 
@@ -1100,6 +1130,30 @@ class Listener:
                     session._detach_session()
                 self.connection._fail_pending_transactions(e)
                 break
+            except Exception as e:
+                if self.connection.closed:
+                    # closed or detached meanwhile, so nothing is left to read
+                    # (before python 3.12, asyncio.wait_for can raise this
+                    # instead of the cancellation that came with the close)
+                    break
+                # fail the commands waiting for a response instead of leaving
+                # them hanging. stop rather than retry, since the error may
+                # persist; the next send() starts a new listener
+                logger.warning(
+                    "unexpected exception while reading websocket: %s",
+                    e,
+                    exc_info=True,
+                )
+                for session in list(self.connection._sessions.values()):
+                    if session._inbox is not None:
+                        # only after the responses already routed to the session
+                        session._inbox.put_nowait(
+                            _ReceiveError(e, list(session.mapper))
+                        )
+                    else:
+                        session._fail_pending_transactions(e)
+                self.connection._fail_pending_transactions(e)
+                break
 
             if not self.running:
                 # if we have been cancelled or otherwise stopped running
@@ -1162,7 +1216,6 @@ class Listener:
                                 e,
                                 exc_info=True,
                             )
-                            raise
                 except asyncio.CancelledError:
                     break
                 except Exception:
