@@ -1002,3 +1002,11 @@ async def test_send_raises_result_parse_error(browser: zd.Browser) -> None:
 
     with pytest.raises(KeyError, match="missing"):
         await tab.send(get_missing_field(), timeout=5)
+
+
+async def test_get_timeout_raises(browser: zd.Browser) -> None:
+    tab = await browser.get("about:blank", new_tab=True)
+    with pytest.raises(asyncio.TimeoutError):
+        await tab.get(sample_file("groceries.html"), timeout=0)
+    with pytest.raises(asyncio.TimeoutError):
+        await browser.get(sample_file("groceries.html"), new_tab=True, timeout=0)

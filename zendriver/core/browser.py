@@ -441,7 +441,11 @@ class Browser:
             self.targets[:] = [t for t in self.targets if t.target_id != target_id]
 
     async def get(
-        self, url: str = "about:blank", new_tab: bool = False, new_window: bool = False
+        self,
+        url: str = "about:blank",
+        new_tab: bool = False,
+        new_window: bool = False,
+        timeout: Union[int, float] = NAVIGATION_TIMEOUT,
     ) -> tab.Tab:
         """top level get. utilizes the first tab to retrieve given url.
 
@@ -452,6 +456,7 @@ class Browser:
         :param url: the url to navigate to
         :param new_tab: open new tab
         :param new_window:  open new window
+        :param timeout: seconds to wait for the navigation to commit
         :return: Page
         :raises asyncio.TimeoutError: when the navigation does not commit in time
         :raises RuntimeError: when a new tab or window closes before its navigation
@@ -471,15 +476,17 @@ class Browser:
         if not self.config.autodiscover_targets:
             if new_tab or new_window:
                 if not self._should_open_blank_tab(url):
-                    return await self._open_tab_without_discovery(url, new_window)
+                    return await self._open_tab_without_discovery(
+                        url, new_window, timeout
+                    )
                 connection = await self._open_tab_without_discovery(
-                    "about:blank", new_window
+                    "about:blank", new_window, timeout
                 )
-                if await self._navigate_tab_without_discovery(connection, url):
+                if await self._navigate_tab_without_discovery(connection, url, timeout):
                     await self._close_download_tab(connection)
                 return connection
             connection, _ = self._get_first_tab()
-            await self._navigate_tab_without_discovery(connection, url)
+            await self._navigate_tab_without_discovery(connection, url, timeout)
             return connection
 
         navigated_target_ids: set[cdp.target.TargetID] = set()
@@ -522,9 +529,7 @@ class Browser:
                     url,
                     _get_elapsed(started),
                 )
-                await asyncio.wait_for(
-                    wait_for_navigation(target_id), NAVIGATION_TIMEOUT
-                )
+                await asyncio.wait_for(wait_for_navigation(target_id), timeout)
                 logger.debug(
                     "navigation of target %s committed after %.3fs",
                     target_id,
@@ -565,7 +570,7 @@ class Browser:
                 await self._close_download_tab(connection)
             if is_download or error_text == "net::ERR_ABORTED":
                 return connection
-            await asyncio.wait_for(wait_for_navigation(target_id), NAVIGATION_TIMEOUT)
+            await asyncio.wait_for(wait_for_navigation(target_id), timeout)
             logger.debug(
                 "navigation of target %s committed after %.3fs",
                 target_id,
@@ -600,7 +605,10 @@ class Browser:
         return connection, connection.target_id
 
     async def _navigate_tab_without_discovery(
-        self, connection: tab.Tab, url: str
+        self,
+        connection: tab.Tab,
+        url: str,
+        timeout: Union[int, float] = NAVIGATION_TIMEOUT,
     ) -> bool:
         """returns whether the navigation turned into a download"""
         committed_urls: dict[cdp.network.LoaderId, str] = {}
@@ -634,7 +642,7 @@ class Browser:
             if is_download or error_text == "net::ERR_ABORTED":
                 return bool(is_download)
             if loader_id is not None:
-                await asyncio.wait_for(wait_for_commit(loader_id), NAVIGATION_TIMEOUT)
+                await asyncio.wait_for(wait_for_commit(loader_id), timeout)
                 logger.debug(
                     "navigation of target %s committed after %.3fs",
                     connection.target_id,
@@ -653,7 +661,12 @@ class Browser:
         if connection.target is not None:
             connection.target.url = committed_url
 
-    async def _open_tab_without_discovery(self, url: str, new_window: bool) -> tab.Tab:
+    async def _open_tab_without_discovery(
+        self,
+        url: str,
+        new_window: bool,
+        timeout: Union[int, float] = NAVIGATION_TIMEOUT,
+    ) -> tab.Tab:
         if not self.connection:
             raise RuntimeError("Browser not yet started. use await browser.start()")
         browser_connection = self.connection
@@ -701,7 +714,7 @@ class Browser:
             if _is_navigation_committed(frame_tree.frame.url, url):
                 committed_urls.append(frame_tree.frame.url)
             elif not connection.closed:
-                await asyncio.wait_for(changed.wait(), NAVIGATION_TIMEOUT)
+                await asyncio.wait_for(changed.wait(), timeout)
             if not connection.closed:
                 logger.debug(
                     "navigation of target %s committed after %.3fs",

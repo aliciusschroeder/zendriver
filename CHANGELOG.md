@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Add a `timeout` argument to `Browser.get()` and `Tab.get()` for how long to wait for the navigation, instead of the fixed 10 seconds. `Tab.get()` on an open tab now also raises `asyncio.TimeoutError` when `Page.navigate` does not respond in that time, where it used to wait without a limit @aliciusschroeder
+
 ### Changed
 
 ### Removed
