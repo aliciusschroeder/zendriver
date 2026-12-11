@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fix `Element.mouse_click()` swallowing a timeout or cancellation that arrives while it flashes the element, so that `asyncio.wait_for` and `task.cancel()` take effect @aliciusschroeder
+
 ### Added
 
 ### Changed
