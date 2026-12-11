@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fix `Tab.find`, `select`, `find_all`, `select_all`, `xpath`, `wait_for`, `tab(...)`, `verify_cf` and `cf_is_interactive_challenge_present` hanging forever instead of returning or raising at their `timeout` when the page stops answering, for example while an `alert()` is open. A single lookup that takes longer than the timeout plus half a second is cut off as well. `xpath(timeout=0)` now runs the query once instead of returning `[]`, and `verify_cf` no longer overruns its timeout by up to `click_delay` @aliciusschroeder
+
 ### Added
 
 ### Changed

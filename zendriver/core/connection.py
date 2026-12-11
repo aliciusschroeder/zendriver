@@ -12,6 +12,7 @@ import urllib.parse
 from typing import (
     TYPE_CHECKING,
     Any,
+    Awaitable,
     Callable,
     Generic,
     Generator,
@@ -1017,6 +1018,35 @@ def _get_connect_address(websocket_url: str) -> tuple[str, dict[str, Any]]:
     port = url.port or 80
     local_url = url._replace(netloc=f"localhost:{port}").geturl()
     return local_url, {"host": url.hostname, "port": port}
+
+
+async def _wait_for(aw: Awaitable[T], timeout: float) -> T:
+    """
+    asyncio.wait_for, minus its lost cancellations before python 3.12: there,
+    a cancellation of the caller that arrives in the loop iteration in which
+    aw finishes is dropped, and wait_for returns aw's result (or raises its
+    exception) instead, so a cancelled caller keeps running.
+    see https://github.com/python/cpython/issues/86296
+
+    like wait_for, aw is cancelled, and gets to finish, when the timeout runs
+    out (raising asyncio.TimeoutError) or the caller is cancelled.
+    """
+    task = asyncio.ensure_future(aw)
+    # aw's outcome is dropped on timeout or cancellation; retrieve it so that
+    # asyncio does not log "exception was never retrieved"
+    task.add_done_callback(lambda t: t.cancelled() or t.exception())
+    try:
+        done, _ = await asyncio.wait({task}, timeout=timeout)
+    except asyncio.CancelledError:
+        task.cancel()
+        await asyncio.wait({task})
+        raise
+    if not done:
+        task.cancel()
+        await asyncio.wait({task})
+        if task.cancelled() or task.exception() is None:
+            raise asyncio.TimeoutError
+    return task.result()
 
 
 def _accepts_connection_argument(handler: Callable[..., Any]) -> bool:
