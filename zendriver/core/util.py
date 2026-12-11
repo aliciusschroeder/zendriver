@@ -1,13 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import logging
-import os
 import subprocess
 import threading
 import types
 import typing
-import weakref
 from asyncio import AbstractEventLoop
 from pathlib import Path
 from typing import Any, Callable, List, Optional, Set, Union
@@ -22,7 +21,7 @@ if typing.TYPE_CHECKING:
     from .browser import Browser
     from .config import PathLike
 from .. import cdp
-from .config import BrowserType, Config
+from .config import BrowserType, Config, Screen
 
 __registered__instances__: Set[Browser] = set()
 
@@ -44,6 +43,7 @@ async def start(
     port: Optional[int] = None,
     expert: Optional[bool] = None,
     user_agent: Optional[str] = None,
+    screen: Optional[Screen] = None,
     **kwargs: Any,
 ) -> Browser:
     """
@@ -77,6 +77,10 @@ async def start(
 
     :param user_agent: if set, this will be used as the user agent for the browser.
 
+    :param screen: the :class:`zendriver.Screen` a headless browser should report to pages
+                   (size, device pixel ratio, color depth, work area, wide gamut and HDR),
+                   instead of Chrome's 800x600 default. Ignored when not headless.
+
     :return:
     """
     if not config:
@@ -92,6 +96,7 @@ async def start(
             port=port,
             expert=expert,
             user_agent=user_agent,
+            screen=screen,
             **kwargs,
         )
     from .browser import Browser
@@ -123,6 +128,16 @@ async def create_from_undetected_chromedriver(driver: Any) -> Browser:
 
 def get_registered_instances() -> Set[Browser]:
     return __registered__instances__
+
+
+def is_ip_or_localhost(host: str) -> bool:
+    """whether chrome's devtools server accepts the host in a Host header"""
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        name = host.lower().rstrip(".")
+        return name == "localhost" or name.endswith(".localhost")
 
 
 def free_port() -> int:
@@ -200,6 +215,33 @@ def filter_recurse(
                 return result
 
     return None
+
+
+def build_node_index(doc: cdp.dom.Node) -> dict[int, cdp.dom.Node]:
+    """
+    build an index that maps node ids to nodes in a single pass.
+
+    the tree returned by DOM.getDocument(-1, True) already contains all children, shadow
+    roots and iframe content documents, so this index allows looking up a node by its id
+    in O(1) instead of scanning the whole tree for every node id.
+
+    :param doc: the document node
+    :return: a mapping of node ids to nodes
+    """
+    index: dict[int, cdp.dom.Node] = {}
+    stack = [doc]
+    while stack:
+        node = stack.pop()
+        if node is None:
+            continue
+        index[node.node_id] = node
+        if node.children:
+            stack.extend(node.children)
+        if node.shadow_roots:
+            stack.extend(node.shadow_roots)
+        if node.content_document is not None:
+            stack.append(node.content_document)
+    return index
 
 
 def circle(
@@ -300,7 +342,7 @@ def loop() -> AbstractEventLoop:
     return loop
 
 
-def cdp_get_module(domain: Union[str, types.ModuleType]) -> Any:
+def cdp_get_module(domain: Union[str, types.ModuleType]) -> types.ModuleType:
     """
     get cdp module by given string
 
@@ -332,6 +374,75 @@ def cdp_get_module(domain: Union[str, types.ModuleType]) -> Any:
     return domain_mod
 
 
+class _ProcessStderr:
+    """
+    Reads the stderr pipe of a process in the background, so that the process never
+    blocks on a full pipe. Until buffering is stopped, the last ``limit`` bytes are kept
+    to diagnose startup failures. Afterwards, each line is logged at DEBUG level.
+    """
+
+    def __init__(
+        self,
+        stream: typing.IO[bytes],
+        output_logger: logging.Logger,
+        limit: int = 2**16,
+    ) -> None:
+        self._stream = stream
+        self._logger = output_logger
+        self._limit = limit
+        self._lock = threading.Lock()
+        self._buffer = bytearray()
+        self._buffering = True
+        self._eof = threading.Event()
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self) -> None:
+        pending = b""
+        try:
+            while chunk := self._stream.read(8192):
+                with self._lock:
+                    if self._buffering:
+                        self._buffer += chunk
+                        del self._buffer[: -self._limit]
+                        continue
+                pending = self._log_lines(pending + chunk)
+        except (OSError, ValueError):
+            pass
+        finally:
+            self._log_line(pending)
+            self._eof.set()
+            try:
+                self._stream.close()
+            except OSError:
+                pass
+
+    def _log_lines(self, data: bytes) -> bytes:
+        if not self._logger.isEnabledFor(logging.DEBUG):
+            return b""
+        *lines, pending = data.split(b"\n")
+        for line in lines:
+            self._log_line(line)
+        if len(pending) > self._limit:
+            self._log_line(pending)
+            return b""
+        return pending
+
+    def _log_line(self, line: bytes) -> None:
+        text = line.decode("utf-8", errors="replace").rstrip()
+        if text:
+            self._logger.debug("Browser stderr: %s", text)
+
+    def stop_buffering(self) -> None:
+        with self._lock:
+            self._buffering = False
+            self._buffer.clear()
+
+    async def get_text(self, timeout: float = 0.25) -> str:
+        await asyncio.to_thread(self._eof.wait, timeout)
+        with self._lock:
+            return self._buffer.decode("utf-8", errors="replace")
+
+
 def _start_process(
     exe: str | Path,
     params: List[str],
@@ -348,83 +459,12 @@ def _start_process(
 
     :return: An instance of `subprocess.Popen`.
     """
-    process = subprocess.Popen(
+    return subprocess.Popen(
         [str(exe)] + params,
-        stdin=subprocess.PIPE,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
+        bufsize=0,
         close_fds=is_posix,
         env=None if env is None else dict(env),
     )
-    if process.stderr is not None:
-        _stderr_tails[process] = _StderrTail(process.stderr)
-    return process
-
-
-class _StderrTail:
-    """
-    Keep reading the stderr of a browser process in a daemon thread.
-
-    A browser whose stderr pipe is full blocks on its next log write and stops
-    answering CDP, so the pipe is drained for as long as the browser runs. Only
-    the last ``size`` bytes are kept, to show them when the browser fails to start.
-    """
-
-    def __init__(self, stream: typing.IO[bytes], size: int = 2**16) -> None:
-        self._size = size
-        self._data = bytearray()
-        self._lock = threading.Lock()
-        self._thread = threading.Thread(
-            target=self._drain,
-            args=(stream,),
-            name="zendriver-browser-stderr",
-            daemon=True,
-        )
-        self._thread.start()
-
-    def _drain(self, stream: typing.IO[bytes]) -> None:
-        try:
-            # os.read returns what is available instead of waiting for a full chunk
-            while chunk := os.read(stream.fileno(), 2**16):
-                with self._lock:
-                    self._data += chunk
-                    del self._data[: -self._size]
-        except (OSError, ValueError):
-            pass
-        finally:
-            stream.close()
-
-    async def read(self, n: int, timeout: float) -> bytes:
-        # give the thread a moment to read what an exiting browser wrote last
-        await asyncio.to_thread(self._thread.join, timeout)
-        with self._lock:
-            return bytes(self._data[max(0, len(self._data) - n) :])
-
-
-_stderr_tails: weakref.WeakKeyDictionary[subprocess.Popen[bytes], _StderrTail] = (
-    weakref.WeakKeyDictionary()
-)
-
-
-async def _read_process_stderr(process: subprocess.Popen[bytes], n: int = 2**16) -> str:
-    """
-    Read up to the given number of bytes the given process last wrote to stderr.
-
-    Read bytes are automatically decoded to utf-8.
-    """
-    tail = _stderr_tails.get(process)
-    if tail is not None:
-        return (await tail.read(n, 0.25)).decode("utf-8", errors="replace")
-
-    async def read_stderr() -> bytes:
-        if process.stderr is None:
-            raise ValueError("Process has no stderr")
-        return await asyncio.to_thread(process.stderr.read, n)
-
-    try:
-        return (await asyncio.wait_for(read_stderr(), 0.25)).decode(
-            "utf-8", errors="replace"
-        )
-    except asyncio.TimeoutError:
-        logger.debug("Timeout reading process stderr")
-        return ""

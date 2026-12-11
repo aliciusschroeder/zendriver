@@ -9,27 +9,104 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Headless browsers now send their user-agent client hints (`Sec-CH-UA*` request headers, `navigator.userAgentData`): the override removing the `HeadlessChrome` token from the user agent used to drop them, leaving a Chrome without client hints for anti-bot solutions to spot @khamaileon
 - `--disable-session-crashed-bubble` is no longer passed to the browser twice
 - Concurrent commands on a connection that is not open yet no longer each open their own websocket. The extra websockets leaked, and commands sent on them never got a response, so those calls hung
-- A command whose response zendriver cannot parse, for example a field or enum value from a newer Chrome than the bundled protocol, now raises `ProtocolException` instead of hanging forever. An event handler that fails when it is called, or an unexpected error while reading the connection, no longer stops all further responses and events on that connection and its tabs
+- An event handler that fails when it is called, or an unexpected error while reading the connection, no longer stops all further responses and events on that connection and its tabs
 - `Tab.find`, `select`, `find_all`, `select_all`, `xpath`, `wait_for`, `tab(...)`, `verify_cf` and `cf_is_interactive_challenge_present` now return or raise at their `timeout` when the page stops answering, for example while an `alert()` is open, instead of hanging forever. A single lookup that takes longer than the timeout plus half a second is cut off as well. `xpath(timeout=0)` now runs the query once instead of returning `[]`, and `verify_cf` no longer overruns its timeout by up to `click_delay`
 - `Browser.stop()` now always terminates the browser process and removes the temporary profile. It no longer hangs on a browser that stopped responding, no longer aborts when the browser crashed just before, and no longer raises when called twice at once. The cleanup at exit for a browser that was never stopped explicitly no longer leaves the temporary profile behind under `asyncio.run`
 - Cancelling `zendriver.start()`, for example with `asyncio.wait_for`, or a failure after the browser was launched no longer leaves the browser process running with its temporary profile. An existing browser that `start()` only attached to is left running
-- Chrome no longer stops responding once it has written about 64 KiB to stderr, which happened quickly with `--enable-logging=stderr` and over long sessions with certificate errors. A browser that fails to start but keeps running now has its stderr output in the log
 - `expect_request` and `expect_response` no longer mix up requests when several matching requests start at once: `.request`, `.response` and `.response_body` now all belong to the first match
 - Sending a command no longer raises `ValueError: list.remove(x): x not in list` when the handlers of one CDP domain were removed and a handler for another domain was added, as happens after an `expect_request` block
 - Elements with an attribute named like a `dict` method, such as `<br clear="all">`, no longer break `Element.update()`, `repr()` and `Element.get()`: `ContraDict` keys no longer shadow its methods
 - `async with browser:` and `async with tab:` now let an exception from the block propagate unchanged, instead of rebuilding it, which turned `json.JSONDecodeError`, `ExceptionGroup` and similar errors into `TypeError` and dropped `ProtocolException.code`
 - `tab(text=...)` now searches for text and `tab(selector=...)` for a CSS selector. The two arguments were swapped
 - `Tab.wait_for_ready_state()` now returns when the page is already past the requested state, so the default `until="interactive"` no longer times out on a page that is already `complete`
-- A timeout or cancellation that arrives while zendriver enables a CDP domain for an event handler, or while `Element.mouse_click` flashes the element, is no longer swallowed, so `asyncio.wait_for` and `task.cancel()` take effect
+- A timeout or cancellation that arrives while `Element.mouse_click` flashes the element is no longer swallowed, so `asyncio.wait_for` and `task.cancel()` take effect
+- A command that times out or is cancelled while zendriver enables a CDP domain for an event handler no longer makes every later command on that connection enable the domain again and wait behind the pending one, for example while an `alert()` blocks the page
+- Before Python 3.12, a cancellation that arrives together with the response to a command sent with a `timeout` is no longer dropped
 
 ### Added
 
 ### Changed
 
+- A command whose response zendriver cannot parse, for example a field or enum value from a newer Chrome than the bundled protocol, now raises `ProtocolException` with the parse error as its `__cause__`, instead of the parse error itself
+
 ### Removed
+
+## [0.20.1] - 2026-12-09
+
+### Fixed
+
+- Fix `Connection.send()` hanging instead of raising when a command's response cannot be parsed, and include Chrome's error details in `ProtocolException` messages @stephanlensky
+- Fix `Config.add_extension()` not loading extensions in Chrome 137+, which ignores `--load-extension`, by loading them through CDP @stephanlensky
+- Fix `Element.value` always returning `None` instead of the element's `value` attribute, and add `Element.get_value()` to get the current value of a form field @stephanlensky
+- Fix the browser failing to start when running as administrator on Windows by disabling the sandbox automatically, as is already done when running as root @stephanlensky
+- Fix tabs opened on a url in headless mode, such as with `browser.get(url, new_tab=True)`, sending the `HeadlessChrome` user agent in their first request @stephanlensky
+
+## [0.20.0] - 2026-12-07
+
+### Fixed
+
+- Fix connecting to an existing browser by host name, such as `host.docker.internal` from inside a Docker container @stephanlensky
+- Fix `Element.send_keys()` failing on emojis made of several code points, such as flags and skin tones @stephanlensky
+
+### Added
+
+- Add an optional `timeout` argument to `Connection.send()` and `Tab.send()` @stephanlensky
+
+### Changed
+
+- `Element.send_keys()` now sends `keyDown`/`keyUp` events instead of `char` events, so key listeners fire and `\n` presses Enter. `\t` now moves focus. For the old behavior, use `send_keys(KeyEvents.from_text(text, KeyPressEvent.CHAR))` @stephanlensky
+
+## [0.19.0] - 2026-12-07
+
+### Fixed
+
+- Fix `Element.clear_input()` and `Element.clear_input_by_deleting()` not clearing `<textarea>` elements @stephanlensky
+- Fix calling an element with a method name containing a quote, such as `element("x'y")`, producing invalid JavaScript @stephanlensky
+
+### Added
+
+- Export a `JsonValue` type alias from `zendriver` for the JSON values returned by `Tab.evaluate()` and `Element.apply()` @I1Kuz @stephanlensky
+
+### Changed
+
+- `Tab.evaluate()`, `Tab.js_dumps()`, `Element.apply()` and `HTTPApi` methods are now annotated to return `JsonValue` instead of `Any`. Type-checked code may need to narrow results with `isinstance()` or `typing.cast()` @I1Kuz @stephanlensky
+- Awaiting a `Tab` or `Connection` and `Connection.wait()` now return the tab or connection itself instead of `None`, and awaiting an `Element` is annotated to return the `Element` @I1Kuz @stephanlensky
+- `Element.apply()` and calling an element now raise `ProtocolException` when the JavaScript function throws, like `Tab.evaluate()`, instead of returning the thrown value @stephanlensky
+
+## [0.18.1] - 2026-12-05
+
+### Fixed
+
+- Fix `mypy` `no-any-return` error on Windows in `zendriver.core.config.is_root()` @I1Kuz
+- Fix `cdp.target.TargetFilter` raising `TypeError: Object of type FilterEntry is not JSON serializable` when passed to `Target` commands, and `cdp.dom_snapshot.ArrayOfStrings.from_json` returning plain integers instead of `StringIndex` items @I1Kuz
+- Fix browser processes hanging when their `stdout` or `stderr` output fills the OS pipe buffer: `stdin` and `stdout` now use `DEVNULL`, and `stderr` is drained in the background while still capturing startup errors and logging later output at `DEBUG` level @I1Kuz
+- Fix `Browser.get()` hanging for 10 seconds until `TimeoutError` when navigating an open tab to a download, HTTP 204 or other aborted URL, where Chrome does not emit `Target.targetInfoChanged`. `Browser.get()` with `new_tab=True` or `new_window=True` still times out in these cases @I1Kuz
+- Fix `Tab.close()` hanging for 10 seconds until `TimeoutError` when `autodiscover_targets=False`, where Chrome does not emit `Target.targetDestroyed`, and leaving the closed tab in `Browser.tabs` @I1Kuz
+- Fix the CDP generator producing a module that fails to import when the protocol has a property named after a Python keyword, such as the `or` and `not` properties of `ServiceWorker.ServiceWorkerRouterCondition` @I1Kuz
+- Fix `Browser.get()` hanging for 10 seconds until `TimeoutError` when `autodiscover_targets=False`, for both open and new tabs and windows, and returning a tab whose `url` was not updated @I1Kuz
+
+### Added
+
+- `Browser.stop()` accepts a `timeout` (default 3 seconds) for how long to wait for the browser process to exit gracefully before killing it @stephanlensky
+
+### Changed
+
+- `Browser.get()` with `new_tab=True` or `new_window=True` now raises `RuntimeError` as soon as the new tab closes before its navigation commits, for example when the URL is a download, instead of `asyncio.TimeoutError` after 10 seconds @I1Kuz
+- CSS queries (`Tab.query_selector`, `Tab.query_selector_all`) now reuse a cached document tree and node index instead of requesting the complete DOM via `DOM.getDocument` on every call. `query_selector` is roughly 30-40x faster and `query_selector_all` roughly 20x faster on repeated queries, with one extra `DOM.getDocument` per document or navigation.
+
+## [0.18.0] - 2026-11-20
+
+### Fixed
+
+- Headless browsers now send their user-agent client hints (`Sec-CH-UA*` request headers, `navigator.userAgentData`): the override removing the `HeadlessChrome` token from the user agent used to drop them, leaving a Chrome without client hints for anti-bot solutions to spot @khamaileon
+- Cross-site iframes and workers of a headless browser carry its user agent from their first script: Chrome attaches to them as soon as they exist and keeps them paused until they are prepared, instead of zendriver preparing them when a command is first sent to them. A cross-site iframe (an anti-bot challenge, typically) used to see `HeadlessChrome` while the page around it did not @khamaileon
+- `Browser.targets` no longer keeps the cross-site iframes of a page that navigated away, which Chrome stops listing without reporting them destroyed, so `Tab.get_frames` no longer returns them @stephanlensky
+
+### Added
+
+- Add the `screen` option to `zendriver.start()`, `Browser.create()` and `Config`, along with a `Screen` dataclass, to choose the screen a headless browser reports to pages (size, device pixel ratio, color depth, work area, wide gamut and HDR) instead of Chrome's 800x600 default, a common headless tell. It is applied process-wide through Chrome's own `--screen-info` and `--force-color-profile` switches, so pages, iframes, workers and popups all agree @khamaileon
 
 ## [0.17.1] - 2026-10-01
 

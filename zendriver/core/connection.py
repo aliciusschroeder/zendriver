@@ -8,9 +8,11 @@ import json
 import logging
 import sys
 import types
+import urllib.parse
 from typing import (
     TYPE_CHECKING,
     Any,
+    Awaitable,
     Callable,
     Generic,
     Generator,
@@ -33,6 +35,7 @@ if TYPE_CHECKING:
 
 
 T = TypeVar("T")
+ConnectionT = TypeVar("ConnectionT", bound="Connection")
 
 GLOBAL_DELAY = 0.005
 MAX_SIZE: int = 2**28
@@ -47,10 +50,14 @@ class ProtocolException(Exception):
     def __init__(self, *args: Any):
         self.message = None
         self.code = None
+        self.data = None
         self.args = args
         if isinstance(args[0], dict):
             self.message = args[0].get("message", None)  # noqa
             self.code = args[0].get("code", None)
+            self.data = args[0].get("data", None)
+            if self.data is not None:
+                self.message = f"{self.message}: {self.data}"
 
         elif hasattr(args[0], "to_json"):
 
@@ -239,6 +246,12 @@ class Connection(metaclass=CantTouchThis):
         self._inbox: asyncio.Queue[dict[str, Any] | _ReceiveError] | None = None
         self._attach_lock = asyncio.Lock()
         self._open_lock = asyncio.Lock()
+        # handlers of zendriver itself, kept apart from the user's handlers so that
+        # they neither show up in them nor go away with remove_handlers()
+        self._internal_handlers: dict[Any, list[Callable[..., Any]]] = (
+            collections.defaultdict(list)
+        )
+        self._child_session_ids: set[str] = set()
         self.__dict__.update(**kwargs)
 
     @property
@@ -468,10 +481,12 @@ class Connection(metaclass=CantTouchThis):
             async with self._open_lock:
                 if self.websocket is None:
                     try:
+                        url, address = _get_connect_address(self.websocket_url)
                         self.websocket = await websockets.connect(
-                            self.websocket_url,
+                            url,
                             ping_timeout=PING_TIMEOUT,
                             max_size=MAX_SIZE,
+                            **address,
                         )
                         self.listener = Listener(self)
                     except (Exception,) as e:
@@ -499,20 +514,33 @@ class Connection(metaclass=CantTouchThis):
                 cdp.target.attach_to_target(self.target_id, flatten=True),
                 _is_update=True,
             )
-            self.session_id = session_id
-            self._session_parent = browser_connection
-            self._inbox = asyncio.Queue()
-            browser_connection._sessions[session_id] = self
-            self.websocket = browser_connection.websocket
-            self.listener = Listener(self)
+            self._bind_session(browser_connection, session_id)
             logger.debug(
                 "attached to target %s (session %s)", self.target_id, session_id
             )
+
+    def _bind_session(self, browser_connection: Connection, session_id: str) -> None:
+        """
+        use the given flat session of the browser connection for this target, whether
+        it was attached on request or by chrome itself (see _auto_attach_children)
+        """
+        self.session_id = session_id
+        self._session_parent = browser_connection
+        self._inbox = asyncio.Queue()
+        browser_connection._sessions[session_id] = self
+        self.websocket = browser_connection.websocket
+        self.listener = Listener(self)
 
     def _detach_session(self) -> None:
         """
         forgets the flat session locally. the browser side session is not touched.
         """
+        if self._session_parent is not None:
+            for child_session_id in self._child_session_ids:
+                child = self._session_parent._sessions.get(child_session_id)
+                if child is not None:
+                    child._detach_session()
+        self._child_session_ids.clear()
         if self._session_parent is not None and self.session_id is not None:
             self._session_parent._sessions.pop(self.session_id, None)
         self.session_id = None
@@ -586,7 +614,7 @@ class Connection(metaclass=CantTouchThis):
         """
         asyncio.ensure_future(self.send(cdp_obj))
 
-    async def wait(self, t: int | float | None = None) -> None:
+    async def wait(self: ConnectionT, t: int | float | None = None) -> ConnectionT:
         """
         waits until the event listener reports idle (no new events received in certain timespan).
         when `t` is provided, ensures waiting for `t` seconds, no matter what.
@@ -612,10 +640,11 @@ class Connection(metaclass=CantTouchThis):
             if isinstance(t, (int, float)):
                 # explicit time is given, which is now passed
                 # so bail out early
-                return
+                return self
         except AttributeError:
             # no listener created yet
             pass
+        return self
 
     async def __aenter__(self) -> "Connection":
         """:meta private:"""
@@ -627,7 +656,7 @@ class Connection(metaclass=CantTouchThis):
         """:meta private:"""
         await self.aclose()
 
-    def __await__(self) -> Any:
+    def __await__(self: ConnectionT) -> Generator[Any, None, ConnectionT]:
         """
         updates targets and wait for event listener to report idle.
         idle is reported when no new events are received for the duration of 1 second
@@ -646,6 +675,8 @@ class Connection(metaclass=CantTouchThis):
         self,
         cdp_obj: Generator[dict[str, Any], dict[str, Any], T],
         _is_update: bool = False,
+        *,
+        timeout: float | None = None,
     ) -> T:
         """
         send a protocol command. the commands are made using any of the cdp.<domain>.<method>()'s
@@ -656,8 +687,29 @@ class Connection(metaclass=CantTouchThis):
         :param _is_update: internal flag
             prevents infinite loop by skipping the registeration of handlers
             when multiple calls to connection.send() are made
+
+        :param timeout: how long to wait for the command to complete, in seconds,
+            before raising :py:obj:`asyncio.TimeoutError`. waits indefinitely when None
         :return:
         """
+        tx = Transaction(cdp_obj)
+        try:
+            if timeout is None:
+                return await self._send(tx, _is_update)
+            # not asyncio.wait_for, which can drop a cancellation of the caller
+            # before python 3.12
+            return await _wait_for(self._send(tx, _is_update), timeout)
+        except asyncio.TimeoutError as e:
+            if timeout is None:
+                raise
+            raise asyncio.TimeoutError(
+                f"command {tx.method} got no response within {timeout} seconds"
+            ) from e
+        finally:
+            if tx.id is not None:
+                self.mapper.pop(tx.id, None)
+
+    async def _send(self, tx: Transaction[T], is_update: bool) -> T:
         await self.aopen()
         if self.websocket is None:
             raise ProtocolException("connection was closed")
@@ -671,7 +723,6 @@ class Connection(metaclass=CantTouchThis):
         if not self.listener or not self.listener.running:
             self.listener = Listener(self)
 
-        tx = Transaction(cdp_obj)
         tx.connection = self
         tx.id = self._next_message_id()
         self.mapper.update({tx.id: tx})
@@ -679,7 +730,7 @@ class Connection(metaclass=CantTouchThis):
         sent = False
         manual_domain = None
         try:
-            if not _is_update:
+            if not is_update:
                 domain_name, _, action = tx.method.partition(".")
                 if action == "enable":
                     manual_domain = self._update_manual_domain(domain_name, action)
@@ -748,23 +799,26 @@ class Connection(metaclass=CantTouchThis):
                 if domain_mod in (cdp.target, cdp.storage):
                     # by default enabled
                     continue
+                enable: Transaction[Any] | None = None
                 try:
                     # we add this before sending the request, because it will
                     # loop indefinite
                     logger.debug("registered %s", domain_mod)
                     self.enabled_domains.append(domain_mod)
 
-                    enable = domain_mod.enable()
-                    await self.send(enable, _is_update=True)
+                    # not through send(), which forgets a cancelled command, to
+                    # tell below whether the enable was written
+                    enable = Transaction(domain_mod.enable())
+                    await self._send(enable, True)
 
                 except asyncio.CancelledError:
                     # an enable that was written stays in the mapper until its
-                    # response arrives; send() forgets one that never left
-                    written = next(
-                        (i for i, t in self.mapper.items() if t.__cdp_obj__ is enable),
-                        None,
-                    )
-                    if written is None:
+                    # response arrives; _send() forgets one that never left
+                    if (
+                        enable is None
+                        or enable.id is None
+                        or self.mapper.get(enable.id) is not enable
+                    ):
                         # don't keep the domain marked as enabled, so the next
                         # send enables it
                         if domain_mod in self.enabled_domains:
@@ -773,7 +827,7 @@ class Connection(metaclass=CantTouchThis):
                         # keep it, or every later send enables it again first
                         # and waits behind the pending one (e.g. while a dialog
                         # blocks the page). only a rejection still undoes it
-                        self._expect_enable_response(written, domain_mod)
+                        self._expect_enable_response(enable.id, domain_mod)
                     raise
                 except Exception:  # as broad as possible, we don't want an error before the "actual" request is sent
                     logger.debug("", exc_info=True)
@@ -876,7 +930,86 @@ class Connection(metaclass=CantTouchThis):
                         user_agent=ua.replace("Headless", ""),
                     )
                 )
+        if self.target is not None and self.target.type_ in ("page", "iframe"):
+            await self._auto_attach_children()
         setattr(self, "_prep_headless_done", True)
+
+    async def _auto_attach_children(self) -> None:
+        """
+        have chrome attach a session to every target this one creates (cross-site
+        iframes, workers) as soon as it exists, paused until the browser has prepared
+        it. a target prepared any later, when a command is first sent to it, runs its
+        first scripts with the native "HeadlessChrome" user agent, which the scripts of
+        a cross-site iframe (an anti-bot challenge, typically) do look at
+        """
+        attached_handlers = self._internal_handlers[cdp.target.AttachedToTarget]
+        if self._on_child_attached not in attached_handlers:
+            attached_handlers.append(self._on_child_attached)
+            self._internal_handlers[cdp.target.DetachedFromTarget].append(
+                self._on_child_detached
+            )
+        await self._send_oneshot(
+            cdp.target.set_auto_attach(
+                auto_attach=True, wait_for_debugger_on_start=True, flatten=True
+            )
+        )
+
+    async def _on_child_attached(self, event: cdp.target.AttachedToTarget) -> None:
+        bound = False
+        try:
+            browser = self._owner
+            browser_connection = self._browser_connection
+            if browser is not None and browser_connection is not None:
+                child = await browser._adopt_target(event.target_info)
+                bound = await self._bind_child_session(
+                    child, browser_connection, event.session_id
+                )
+                await child._prepare_headless()
+        except Exception:
+            logger.debug(
+                "could not prepare target %s",
+                event.target_info.target_id,
+                exc_info=True,
+            )
+
+        try:
+            if event.waiting_for_debugger:
+                await self._send_without_response(
+                    cdp.runtime.run_if_waiting_for_debugger(), event.session_id
+                )
+            if not bound:
+                await self._send_without_response(
+                    cdp.target.detach_from_target(session_id=event.session_id),
+                    self.session_id,
+                )
+        except Exception:
+            logger.debug(
+                "could not resume target %s",
+                event.target_info.target_id,
+                exc_info=True,
+            )
+
+    async def _bind_child_session(
+        self, child: Connection, browser_connection: Connection, session_id: str
+    ) -> bool:
+        async with child._attach_lock:
+            if child.session_id is not None:
+                return False
+            child._bind_session(browser_connection, session_id)
+        self._child_session_ids.add(session_id)
+        return True
+
+    async def _on_child_detached(self, event: cdp.target.DetachedFromTarget) -> None:
+        self._child_session_ids.discard(event.session_id)
+        browser_connection = self._browser_connection
+        if browser_connection is None:
+            return
+        session = browser_connection._sessions.get(event.session_id)
+        if session is None:
+            return
+        session._detach_session()
+        if self._owner is not None and session.target_id is not None:
+            await self._owner._remove_target(session.target_id)
 
     async def _prepare_expert(self) -> None:
         if getattr(self, "_prep_expert_done", None):
@@ -947,7 +1080,19 @@ class Connection(metaclass=CantTouchThis):
                 session._detach_session()
         return message
 
-    async def _send_oneshot(self, cdp_obj: Any) -> Any:
+    async def _send_without_response(
+        self, cdp_obj: Any, session_id: str | None
+    ) -> None:
+        if self.websocket is None:
+            raise ProtocolException("connection was closed")
+        tx = Transaction(cdp_obj)
+        tx.id = self._next_message_id()
+        tx.session_id = session_id
+        await self.websocket.send(tx.message)
+
+    async def _send_oneshot(
+        self, cdp_obj: Generator[dict[str, Any], dict[str, Any], T]
+    ) -> T | None:
         if self.websocket is None:
             raise ValueError("no websocket connection")
 
@@ -962,6 +1107,49 @@ class Connection(metaclass=CantTouchThis):
             return await tx
         except ProtocolException:
             pass
+        return None
+
+
+def _get_connect_address(websocket_url: str) -> tuple[str, dict[str, Any]]:
+    """
+    the url and connection arguments to open a websocket, connecting to the host
+    of the url with a localhost Host header when chrome would reject its host name
+    """
+    url = urllib.parse.urlsplit(websocket_url)
+    if url.hostname is None or util.is_ip_or_localhost(url.hostname):
+        return websocket_url, {}
+    port = url.port or 80
+    local_url = url._replace(netloc=f"localhost:{port}").geturl()
+    return local_url, {"host": url.hostname, "port": port}
+
+
+async def _wait_for(aw: Awaitable[T], timeout: float) -> T:
+    """
+    asyncio.wait_for, minus its lost cancellations before python 3.12: there,
+    a cancellation of the caller that arrives in the loop iteration in which
+    aw finishes is dropped, and wait_for returns aw's result (or raises its
+    exception) instead, so a cancelled caller keeps running.
+    see https://github.com/python/cpython/issues/86296
+
+    like wait_for, aw is cancelled, and gets to finish, when the timeout runs
+    out (raising asyncio.TimeoutError) or the caller is cancelled.
+    """
+    task = asyncio.ensure_future(aw)
+    # aw's outcome is dropped on timeout or cancellation; retrieve it so that
+    # asyncio does not log "exception was never retrieved"
+    task.add_done_callback(lambda t: t.cancelled() or t.exception())
+    try:
+        done, _ = await asyncio.wait({task}, timeout=timeout)
+    except asyncio.CancelledError:
+        task.cancel()
+        await asyncio.wait({task})
+        raise
+    if not done:
+        task.cancel()
+        await asyncio.wait({task})
+        if task.cancelled() or task.exception() is None:
+            raise asyncio.TimeoutError
+    return task.result()
 
 
 def _accepts_connection_argument(handler: Callable[..., Any]) -> bool:
@@ -1107,10 +1295,9 @@ class Listener:
                     )
                     continue
                 try:
-                    if type(event) in self.connection.handlers:
-                        callbacks = self.connection.handlers[type(event)]
-                    else:
-                        continue
+                    callbacks = list(
+                        self.connection._internal_handlers.get(type(event), [])
+                    ) + list(self.connection.handlers.get(type(event), []))
                     if not len(callbacks):
                         continue
                     for callback in callbacks:

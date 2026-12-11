@@ -57,6 +57,7 @@ class CreateBrowser(AbstractAsyncContextManager[zd.Browser]):
         browser_connection_max_tries: int = 180,
         browser_connection_timeout: float = 0.25,
         lang: str | None = None,
+        screen: zd.Screen | None = None,
     ):
         args = []
         if not headless and TestConfig.USE_WAYLAND:
@@ -74,6 +75,7 @@ class CreateBrowser(AbstractAsyncContextManager[zd.Browser]):
             browser_connection_max_tries=browser_connection_max_tries,
             browser_connection_timeout=browser_connection_timeout,
             lang=lang,
+            screen=screen,
         )
 
         self.browser: zd.Browser | None = None
@@ -83,6 +85,9 @@ class CreateBrowser(AbstractAsyncContextManager[zd.Browser]):
         browser_pid = self.browser._process_pid
         assert browser_pid is not None and browser_pid > 0
         await self.browser.wait(0)
+        # chrome on windows can take over 15s to load a new profile's cookie store, and every http request waits for it
+        assert self.browser.connection is not None
+        await self.browser.connection.send(zd.cdp.storage.get_cookies())
         return self.browser
 
     async def __aexit__(
@@ -209,7 +214,7 @@ def cross_site_iframe_url() -> Iterator[str]:
             self.wfile.write(data)
 
         def log_message(self, format: str, *args: object) -> None:
-            pass
+            logger.debug(format, *args)
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
