@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Add an `env` option to `zendriver.start()` and `Config` to give the browser process its own environment variables, for example a `DISPLAY` of its own, instead of the ones of the current process @aliciusschroeder
+
 ### Changed
 
 ### Removed

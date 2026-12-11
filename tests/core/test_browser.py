@@ -3,6 +3,7 @@ import gc
 import http.cookiejar
 import http.server
 import logging
+import os
 import pathlib
 import pickle
 import socket
@@ -136,6 +137,35 @@ async def test_process_stderr_logs_each_line_at_debug_after_buffering_stops(
         "Browser stderr: first warning",
         "Browser stderr: second warning",
     ]
+
+
+async def test_start_passes_env_to_browser_process(mocker: MockerFixture) -> None:
+    start_process = mocker.spy(util, "_start_process")
+    env = {**os.environ, "ZENDRIVER_TEST_ENV": "from config"}
+
+    browser = await zd.start(headless=True, sandbox=False, env=env)
+    await browser.stop()
+
+    assert start_process.call_args.kwargs["env"] == env
+
+
+async def test_start_process_gives_env_to_process() -> None:
+    process = util._start_process(
+        sys.executable,
+        ["-c", "import os, sys; sys.stderr.write(os.environ['ZENDRIVER_TEST_ENV'])"],
+        is_posix=sys.platform != "win32",
+        env={**os.environ, "ZENDRIVER_TEST_ENV": "from config"},
+    )
+    assert process.stderr is not None
+    stderr = util._ProcessStderr(process.stderr, logger)
+    try:
+        returncode = await asyncio.to_thread(process.wait, 5)
+        captured = await stderr.get_text(timeout=5)
+    finally:
+        await stop_python_process(process)
+
+    assert returncode == 0
+    assert captured == "from config"
 
 
 async def test_get_content_gets_html_content(browser: zd.Browser) -> None:
