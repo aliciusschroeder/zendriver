@@ -15,7 +15,8 @@ import sys
 import threading
 import time
 import weakref
-from typing import Any, AsyncGenerator, AsyncIterator, Callable, Iterator
+from collections.abc import Iterator
+from typing import Any, AsyncGenerator, AsyncIterator, Callable
 from unittest.mock import MagicMock
 
 import psutil
