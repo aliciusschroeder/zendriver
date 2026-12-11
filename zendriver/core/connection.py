@@ -531,6 +531,19 @@ class Connection(metaclass=CantTouchThis):
         self.websocket = browser_connection.websocket
         self.listener = Listener(self)
 
+    def _descendant_sessions(self, browser_connection: Connection) -> list[Connection]:
+        """
+        the sessions chrome attached below this one (see _auto_attach_children), at
+        any depth
+        """
+        sessions: list[Connection] = []
+        for child_session_id in self._child_session_ids:
+            child = browser_connection._sessions.get(child_session_id)
+            if child is not None:
+                sessions.append(child)
+                sessions.extend(child._descendant_sessions(browser_connection))
+        return sessions
+
     def _detach_session(self) -> None:
         """
         forgets the flat session locally. the browser side session is not touched.
@@ -1007,9 +1020,14 @@ class Connection(metaclass=CantTouchThis):
         session = browser_connection._sessions.get(event.session_id)
         if session is None:
             return
+        # chrome reports neither the detach nor the destruction of the targets below
+        # the detached one (an iframe inside the iframe), whose sessions ended with it
+        sessions = session._descendant_sessions(browser_connection)
         session._detach_session()
-        if self._owner is not None and session.target_id is not None:
-            await self._owner._remove_target(session.target_id)
+        if self._owner is not None:
+            for detached in (session, *sessions):
+                if detached.target_id is not None:
+                    await self._owner._remove_target(detached.target_id)
 
     async def _prepare_expert(self) -> None:
         if getattr(self, "_prep_expert_done", None):

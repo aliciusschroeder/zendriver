@@ -1,5 +1,7 @@
 import asyncio
 
+import pytest
+
 import zendriver as zd
 
 
@@ -80,6 +82,77 @@ async def test_targets_of_frames_removed_by_navigation_are_dropped(
     assert not old_target_ids & target_ids
     assert len(new_frames) == 2
     assert {frame.target_id for frame in new_frames} <= target_ids
+
+
+async def get_announced_frames(browser: zd.Browser, count: int) -> list[zd.Tab]:
+    """the iframe targets known from target events alone, without update_targets()"""
+    frames: list[zd.Tab] = []
+    for _ in range(500):
+        frames = [
+            target
+            for target in browser.targets
+            if isinstance(target, zd.Tab) and target.type_ == "iframe" and target.url
+        ]
+        if len(frames) >= count:
+            return frames
+        await asyncio.sleep(0.01)
+    raise AssertionError(f"expected {count} frames, found {len(frames)}")
+
+
+async def test_targets_of_never_listed_nested_frames_are_dropped_on_navigation(
+    browser: zd.Browser, cross_site_iframe_url: str
+) -> None:
+    if not browser.config.headless:
+        pytest.skip("frames are only attached automatically in headless mode")
+    tab = await browser.get(cross_site_iframe_url)
+    # Target.getTargets has not listed the frames yet: chrome reports the detach of
+    # the child only, and never the destruction of the grandchild
+    old_frames = await get_announced_frames(browser, 2)
+    old_target_ids = {frame.target_id for frame in old_frames}
+    assert len(old_target_ids) == 2
+
+    await tab.get(f"{cross_site_iframe_url}?navigated")
+
+    new_frames: list[zd.Tab] = []
+    target_ids: set[str | None] = set()
+    for _ in range(50):
+        new_frames = await tab.get_frames()
+        target_ids = {target.target_id for target in browser.targets}
+        if len(new_frames) >= 2 and not old_target_ids & target_ids:
+            break
+        await asyncio.sleep(0.1)
+
+    assert not old_target_ids & {t.target_id for t in await browser._get_targets()}
+    assert not old_target_ids & target_ids
+    assert not old_target_ids & browser._unlisted_target_ids
+    assert len(new_frames) == 2
+
+
+async def test_target_of_nested_frame_is_kept_when_parent_frame_is_detached(
+    browser: zd.Browser, cross_site_iframe_url: str
+) -> None:
+    tab = await browser.get(cross_site_iframe_url)
+    frames = await get_announced_frames(browser, 2)
+    child = next(frame for frame in frames if (frame.url or "").endswith("/child"))
+    grandchild = next(
+        frame for frame in frames if (frame.url or "").endswith("/grandchild")
+    )
+
+    # detaching from a frame ends the session of the frame inside it as well, but
+    # both targets live on
+    await child.aclose()
+    await asyncio.sleep(0.2)
+
+    assert child in browser.targets
+    assert grandchild in browser.targets
+    assert {frame.target_id for frame in await tab.get_frames()} == {
+        child.target_id,
+        grandchild.target_id,
+    }
+    assert (
+        await grandchild.evaluate("document.getElementById('grandchild').innerText")
+        == "hello from nested iframe"
+    )
 
 
 async def test_select_with_include_frames_clicks_element_in_cross_site_frame(
