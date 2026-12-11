@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fix a command that times out or is cancelled while zendriver enables a CDP domain for an event handler making every later command on that connection enable the domain again and wait behind the pending one, for example while an `alert()` blocks the page @aliciusschroeder
+- Fix `Connection.send()` still sending a command that failed while the domains of its event handlers were enabled, and a `Domain.enable()` command that was never sent keeping zendriver from enabling that domain for event handlers later @aliciusschroeder
+
 ### Added
 
 ### Changed

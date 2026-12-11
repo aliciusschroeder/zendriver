@@ -693,17 +693,38 @@ class Connection(metaclass=CantTouchThis):
         tx.id = self._next_message_id()
         self.mapper.update({tx.id: tx})
 
-        if not is_update:
-            domain_name, _, action = tx.method.partition(".")
-            if action == "enable":
-                self._update_manual_domain(domain_name, action)
-            await self._register_handlers()
-            if action == "disable":
-                self._update_manual_domain(domain_name, action)
-        if self.websocket is None:
-            raise ProtocolException("target session was detached")
-        tx.session_id = self.session_id
-        await self._send_transaction(tx)
+        sent = False
+        manual_domain = None
+        try:
+            if not is_update:
+                domain_name, _, action = tx.method.partition(".")
+                if action == "enable":
+                    manual_domain = self._update_manual_domain(domain_name, action)
+                await self._register_handlers()
+                if action == "disable":
+                    self._update_manual_domain(domain_name, action)
+            # the command may have failed meanwhile, e.g. when the reader stopped.
+            # don't send a command the caller is told has failed
+            if not tx.done():
+                if self.websocket is None:
+                    raise ProtocolException("target session was detached")
+                tx.session_id = self.session_id
+                await self._send_transaction(tx)
+                sent = True
+        finally:
+            if not sent:
+                # forget the command that never left, and its manual enable,
+                # so that the domain can still be enabled for its handlers
+                self.mapper.pop(tx.id, None)
+                if tx.done() and not tx.cancelled():
+                    # it failed meanwhile, e.g. by the close that then failed
+                    # its write too. send() may raise another error than this
+                    tx.exception()
+                if (
+                    manual_domain is not None
+                    and manual_domain in self.manually_enabled_domains
+                ):
+                    self.manually_enabled_domains.remove(manual_domain)
         try:
             return await tx
         except ProtocolException as e:
@@ -744,19 +765,37 @@ class Connection(metaclass=CantTouchThis):
                 if domain_mod in (cdp.target, cdp.storage):
                     # by default enabled
                     continue
+                enable: Transaction[Any] | None = None
                 try:
                     # we add this before sending the request, because it will
                     # loop indefinite
                     logger.debug("registered %s", domain_mod)
                     self.enabled_domains.append(domain_mod)
 
-                    await self.send(domain_mod.enable(), _is_update=True)
+                    # not through send(), which forgets a cancelled command, to
+                    # tell below whether the enable was written
+                    enable = Transaction(domain_mod.enable())
+                    await self._send(enable, True)
 
                 except asyncio.CancelledError:
-                    if domain_mod in self.enabled_domains:
-                        self.enabled_domains.remove(domain_mod)
+                    # an enable that was written stays in the mapper until its
+                    # response arrives; _send() forgets one that never left
+                    if (
+                        enable is None
+                        or enable.id is None
+                        or self.mapper.get(enable.id) is not enable
+                    ):
+                        # don't keep the domain marked as enabled, so the next
+                        # send enables it
+                        if domain_mod in self.enabled_domains:
+                            self.enabled_domains.remove(domain_mod)
+                    else:
+                        # keep it, or every later send enables it again first
+                        # and waits behind the pending one (e.g. while a dialog
+                        # blocks the page). only a rejection still undoes it
+                        self._expect_enable_response(enable.id, domain_mod)
                     raise
-                except:  # noqa - as broad as possible, we don't want an error before the "actual" request is sent
+                except Exception:  # as broad as possible, we don't want an error before the "actual" request is sent
                     logger.debug("", exc_info=True)
                     try:
                         self.enabled_domains.remove(domain_mod)
@@ -769,19 +808,37 @@ class Connection(metaclass=CantTouchThis):
             # items still present at this point are unused and need removal
             self.enabled_domains.remove(ed)
 
+    def _expect_enable_response(self, tx_id: int, domain_mod: Any) -> None:
+        """
+        takes the place of a cancelled domain enable that reached the browser, so
+        that its response still removes the domain from the enabled domains when
+        the browser rejects the enable
+        """
+
+        def on_response(response: asyncio.Future[Any]) -> None:
+            if response.cancelled() or response.exception() is not None:
+                if domain_mod in self.enabled_domains:
+                    self.enabled_domains.remove(domain_mod)
+
+        stand_in: Transaction[Any] = Transaction(domain_mod.enable())
+        stand_in.connection = self
+        stand_in.id = tx_id
+        stand_in.add_done_callback(on_response)
+        self.mapper[tx_id] = stand_in
+
     def _update_manual_domain(
         self, domain_name: str, action: Literal["enable", "disable"]
-    ) -> None:
+    ) -> Any:
         """
         Updates the enabled domain lists for the given domain name
 
         :param domain_name:
         :param action:
-        :return:
+        :return: the domain module if it was added to the manually enabled domains
         :rtype:
         """
         if action not in ("enable", "disable"):
-            return
+            return None
         try:
             domain_mod = util.cdp_get_module(domain_name.lower())
         except ModuleNotFoundError:
@@ -789,7 +846,7 @@ class Connection(metaclass=CantTouchThis):
                 "Could not find module for domain %s",
                 domain_name,
             )
-            return
+            return None
 
         # manual enables/disables always overwrite auto enabled domains
         if domain_mod in self.enabled_domains:
@@ -798,6 +855,8 @@ class Connection(metaclass=CantTouchThis):
             self.manually_enabled_domains.remove(domain_mod)
         elif action == "enable" and domain_mod not in self.manually_enabled_domains:
             self.manually_enabled_domains.append(domain_mod)
+            return domain_mod
+        return None
 
     async def _prepare_headless(self) -> None:
         """
