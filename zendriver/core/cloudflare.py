@@ -6,7 +6,8 @@ from typing import TYPE_CHECKING, Optional
 
 from zendriver import cdp, util
 from zendriver.core.element import Element
-from zendriver.core.tab import _POLL_GRACE, _wait_for
+from zendriver.core.connection import _wait_for
+from zendriver.core.tab import _POLL_GRACE
 
 if TYPE_CHECKING:
     from zendriver.core.tab import Tab

@@ -135,6 +135,107 @@ async def test_call_with_selector_queries_css(monkeypatch: pytest.MonkeyPatch) -
     assert result is match
 
 
+async def test_query_selector_reuses_cached_document(browser: zd.Browser) -> None:
+    tab = await browser.get(sample_file("groceries.html"))
+    await tab.wait_for_ready_state("complete")
+
+    first = await tab.select("li[aria-label^='Apples']")
+    document = tab._dom_doc
+
+    assert first is not None
+    assert document is not None
+
+    second = await tab.select("#download_file")
+
+    assert second is not None
+    assert tab._dom_doc is document
+
+
+async def test_query_selector_refreshes_cached_document_when_dom_changes(
+    browser: zd.Browser,
+) -> None:
+    tab = await browser.get(sample_file("groceries.html"))
+    assert await tab.select("li") is not None
+
+    await tab.evaluate(
+        "document.body.insertAdjacentHTML('beforeend', '<div id=fresh>fresh</div>')"
+    )
+    fresh = await tab.select("#fresh")
+
+    assert fresh is not None
+    assert fresh.text_all == "fresh"
+
+
+async def test_navigation_invalidates_cached_document(browser: zd.Browser) -> None:
+    tab = await browser.get(sample_file("groceries.html"))
+    assert await tab.select("li") is not None
+    assert tab._dom_doc is not None
+
+    await tab.get(sample_file("groceries.html"))
+
+    assert tab._dom_doc is None
+
+
+async def test_query_selector_sees_mutations_to_existing_elements(
+    browser: zd.Browser,
+) -> None:
+    tab = await browser.get(
+        "data:text/html,<div id='target' data-state='initial'>alpha</div>"
+        "<ul id='list'><li>one</li></ul>"
+    )
+
+    target = await tab.select("#target")
+    assert target is not None
+    assert target.text == "alpha"
+    assert target.attrs.get("data-state") == "initial"
+
+    await tab.evaluate("document.getElementById('target').textContent = 'changed'")
+    target = await tab.select("#target")
+    assert target is not None
+    assert target.text == "changed"
+
+    await tab.evaluate(
+        "document.getElementById('target').setAttribute('data-state', 'updated')"
+    )
+    target = await tab.select("#target")
+    assert target is not None
+    assert target.attrs.get("data-state") == "updated"
+
+    await tab.evaluate(
+        "document.getElementById('target').removeAttribute('data-state')"
+    )
+    target = await tab.select("#target")
+    assert target is not None
+    assert "data-state" not in target.attrs
+
+    listing = await tab.select("#list")
+    assert listing is not None
+    assert len(listing.children) == 1
+
+    await tab.evaluate(
+        "const li = document.createElement('li'); li.textContent = 'two';"
+        "document.getElementById('list').appendChild(li);"
+    )
+    listing = await tab.select("#list")
+    assert listing is not None
+    assert [child.text for child in listing.children] == ["one", "two"]
+
+    await tab.evaluate(
+        "document.getElementById('list').removeChild("
+        "document.getElementById('list').lastElementChild)"
+    )
+    listing = await tab.select("#list")
+    assert listing is not None
+    assert [child.text for child in listing.children] == ["one"]
+
+    # remove_handlers() must not drop the internal DOM invalidation handler
+    tab.remove_handlers()
+    await tab.evaluate("document.getElementById('target').textContent = 'after-clear'")
+    target = await tab.select("#target")
+    assert target is not None
+    assert target.text == "after-clear"
+
+
 async def test_query_selector_all_include_frames_queries_nested_iframe_documents(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1004,6 +1105,84 @@ async def test_awaiting_new_tab_does_not_raise(browser: zd.Browser) -> None:
     assert await tab.evaluate("1 + 1") == 2
 
 
+async def test_awaiting_tab_and_element_returns_them(browser: zd.Browser) -> None:
+    tab = await browser.get(sample_file("groceries.html"))
+    button = await tab.select("#download_file")
+
+    assert await tab is tab
+    assert await button is button
+
+
+async def test_element_apply_raises_on_javascript_error(browser: zd.Browser) -> None:
+    tab = await browser.get(sample_file("groceries.html"))
+    button = await tab.select("#download_file")
+
+    with pytest.raises(ProtocolException):
+        await button.apply("(e) => { throw new Error('apply failed') }")
+
+
+async def test_element_call_escapes_method_name(browser: zd.Browser) -> None:
+    tab = await browser.get(sample_file("groceries.html"))
+    button = await tab.select("#download_file")
+
+    await button("focus")
+    assert await tab.evaluate("document.activeElement.id") == "download_file"
+
+    with pytest.raises(ProtocolException):
+        await button("x'] || (window.injected = true) || e['blur")
+    assert await tab.evaluate("window.injected") is None
+
+
+async def test_clear_input_clears_textarea(browser: zd.Browser) -> None:
+    tab = await browser.get(sample_file("groceries.html"))
+    await tab.wait_for_ready_state("complete")
+    await tab.evaluate(
+        "document.body.insertAdjacentHTML('beforeend', '<textarea id=\"notes\">hello</textarea>')"
+    )
+    textarea = await tab.select("#notes")
+
+    await textarea.clear_input()
+
+    assert await textarea.apply("(e) => e.value") == ""
+
+
+async def test_element_value_returns_value_attribute(browser: zd.Browser) -> None:
+    tab = await browser.get(sample_file("groceries.html"))
+    await tab.wait_for_ready_state("complete")
+    await tab.evaluate(
+        "document.body.insertAdjacentHTML('beforeend', '<input id=\"city\" value=\"Boston\">')"
+    )
+    city = await tab.select("#city")
+
+    assert city.value == "Boston"
+
+
+async def test_element_get_value_returns_typed_text(browser: zd.Browser) -> None:
+    tab = await browser.get(sample_file("groceries.html"))
+    await tab.wait_for_ready_state("complete")
+    await tab.evaluate(
+        "document.body.insertAdjacentHTML('beforeend', '<input id=\"city\">')"
+    )
+    city = await tab.select("#city")
+
+    await city.send_keys("Denver")
+
+    assert await city.get_value() == "Denver"
+
+
+async def test_clear_input_by_deleting_clears_textarea(browser: zd.Browser) -> None:
+    tab = await browser.get(sample_file("groceries.html"))
+    await tab.wait_for_ready_state("complete")
+    await tab.evaluate(
+        "document.body.insertAdjacentHTML('beforeend', '<textarea id=\"notes\">hi</textarea>')"
+    )
+    textarea = await tab.select("#notes")
+
+    await textarea.clear_input_by_deleting()
+
+    assert await textarea.apply("(e) => e.value") == ""
+
+
 async def test_response_to_cancelled_command_does_not_stop_listener(
     browser: zd.Browser,
 ) -> None:
@@ -1055,6 +1234,7 @@ async def test_set_download_path_creates_directory(
 
 async def test_is_scrolled_to_bottom(browser: zd.Browser) -> None:
     tab = await browser.get(sample_file("groceries.html"))
+    await tab.wait_for_ready_state("complete")
     await tab.evaluate("document.body.style.height = '5000px'")
 
     assert not await tab.is_scrolled_to_bottom()
@@ -1068,6 +1248,7 @@ async def test_shadow_children_includes_closed_shadow_root(
     browser: zd.Browser,
 ) -> None:
     tab = await browser.get(sample_file("groceries.html"))
+    await tab.wait_for_ready_state("complete")
     await tab.evaluate(
         """
         const root = document.querySelector("h1").attachShadow({ mode: "closed" });
@@ -1083,6 +1264,7 @@ async def test_shadow_children_includes_closed_shadow_root(
 
 async def test_get_position_abs_includes_scroll_offset(browser: zd.Browser) -> None:
     tab = await browser.get(sample_file("groceries.html"))
+    await tab.wait_for_ready_state("complete")
     await tab.evaluate("document.body.style.height = '5000px'")
     button = await tab.select("#download_file")
 
@@ -1104,6 +1286,7 @@ async def test_element_get_only_returns_html_attributes(browser: zd.Browser) -> 
 
 async def test_element_get_returns_empty_attribute_value(browser: zd.Browser) -> None:
     tab = await browser.get(sample_file("groceries.html"))
+    await tab.wait_for_ready_state("complete")
     await tab.evaluate("document.querySelector('#download_file').disabled = true")
     button = await tab.select("#download_file")
 
@@ -1116,3 +1299,42 @@ async def test_get_timeout_raises(browser: zd.Browser) -> None:
         await tab.get(sample_file("groceries.html"), timeout=0)
     with pytest.raises(asyncio.TimeoutError):
         await browser.get(sample_file("groceries.html"), new_tab=True, timeout=0)
+
+
+async def test_send_raises_error_data(browser: zd.Browser) -> None:
+    tab = browser.main_tab
+    assert tab is not None
+    await tab.send(zd.cdp.web_authn.enable())
+    authenticator_id = await tab.send(
+        zd.cdp.web_authn.add_virtual_authenticator(
+            zd.cdp.web_authn.VirtualAuthenticatorOptions(
+                protocol=zd.cdp.web_authn.AuthenticatorProtocol.CTAP2,
+                transport=zd.cdp.web_authn.AuthenticatorTransport.INTERNAL,
+                has_resident_key=True,
+            )
+        )
+    )
+    credential = zd.cdp.web_authn.Credential(
+        credential_id="AAAA",
+        is_resident_credential=True,
+        private_key="not base64!",
+        sign_count=0,
+        rp_id="example.com",
+        user_handle="AAAA",
+    )
+
+    with pytest.raises(ProtocolException, match="invalid base64"):
+        await tab.send(zd.cdp.web_authn.add_credential(authenticator_id, credential))
+
+
+async def test_send_raises_result_parse_error(browser: zd.Browser) -> None:
+    tab = browser.main_tab
+    assert tab is not None
+
+    def get_missing_field() -> Generator[dict[str, Any], dict[str, Any], Any]:
+        result = yield {"method": "Browser.getVersion", "params": {}}
+        return result["missing"]
+
+    with pytest.raises(ProtocolException, match="could not parse") as exc_info:
+        await tab.send(get_missing_field(), timeout=5)
+    assert isinstance(exc_info.value.__cause__, KeyError)
