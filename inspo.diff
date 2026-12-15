@@ -1,0 +1,787 @@
+diff --git a/zendriver/core/browser.py b/truedriver/core/browser.py
+--- a/zendriver/core/browser.py
++++ b/truedriver/core/browser.py
+@@ -63,6 +63,7 @@ class Browser:
+ 
+     config: Config
+     connection: Connection | None
++    _proxy_auth: dict[str, str] | None = None
+ 
+     @classmethod
+     async def create(
+@@ -130,6 +131,11 @@ def __init__(self, config: Config):
+         # each instance gets it's own copy so this class gets a copy that it can
+         # use to help manage the browser instance data (needed for multiple browsers)
+         self.config = copy.deepcopy(config)
++        # cache proxy auth credentials (if any) for use by tabs
++        try:
++            self._proxy_auth = self.config.get_proxy_auth()
++        except Exception:
++            self._proxy_auth = None
+ 
+         self.targets: List[Connection] = []
+         """current targets (all types)"""
+@@ -255,7 +261,7 @@ async def _handle_target_update(
+                 self.targets.remove(current_tab)
+ 
+     async def get(
+-        self, url: str = "about:blank", new_tab: bool = False, new_window: bool = False
++        self, url: str = "about:blank", new_tab: bool = False, new_window: bool = False, timeout: Union[int, float] = 10
+     ) -> tab.Tab:
+         """top level get. utilizes the first tab to retrieve given url.
+ 
+@@ -266,6 +272,7 @@ async def get(
+         :param url: the url to navigate to
+         :param new_tab: open new tab
+         :param new_window:  open new window
++        :param timeout: timeout in seconds for navigation (time to wait for target info change event)
+         :return: Page
+         :raises: asyncio.TimeoutError
+         """
+@@ -288,10 +295,10 @@ async def get_handler(event: cdp.target.TargetInfoChanged) -> None:
+         self.connection.add_handler(event_type, get_handler)
+ 
+         if new_tab or new_window:
+-            # create new target using the browser session
++            # Create a new blank target first so we can attach auth before navigation
+             target_id = await self.connection.send(
+                 cdp.target.create_target(
+-                    url, new_window=new_window, enable_begin_frame_control=True
++                    "about:blank", new_window=new_window, enable_begin_frame_control=True
+                 )
+             )
+             # get the connection matching the new target_id from our inventory
+@@ -302,14 +309,26 @@ async def get_handler(event: cdp.target.TargetInfoChanged) -> None:
+                 )
+             )  # type: ignore
+             connection.browser = self
++            
++            # Setup proxy auth if needed
++            if self._proxy_auth:
++                await self.setup_proxy_auth(connection)
++            
++            # Now navigate to the requested URL
++            await connection.send(cdp.page.navigate(url))
+         else:
+             # first tab from browser.tabs
+             connection = next(filter(lambda item: item.type_ == "page", self.targets))  # type: ignore
++            connection.browser = self
++            
++            # Setup proxy auth if needed and we're not already on about:blank
++            if self._proxy_auth:
++                await self.setup_proxy_auth(connection)
++            
+             # use the tab to navigate to new url
+             await connection.send(cdp.page.navigate(url))
+-            connection.browser = self
+ 
+-        await asyncio.wait_for(future, 10)
++        await asyncio.wait_for(future, timeout)
+         self.connection.remove_handlers(event_type, get_handler)
+ 
+         return connection
+@@ -436,48 +455,70 @@ async def start(self) -> Browser:
+             ]
+             await self.connection.send(cdp.target.set_discover_targets(discover=True))
+         await self.update_targets()
++        
++        # Setup proxy auth on existing tabs if credentials provided
++        if self._proxy_auth:
++            for t in self.tabs:
++                await self.setup_proxy_auth(t)
++        
+         return self
+ 
+     async def test_connection(self) -> bool:
+-        if not self._http:
+-            raise ValueError("HTTPApi not yet initialized")
++        """Probe the remote debugging HTTP endpoint and cache the /json/version info."""
++        try:
++            if not self._http:
++                return False
++            data = await self._http.get("version")
++            self.info = ContraDict(data, silent=True)
++            return True
++        except Exception:
++            return False
++
++    async def setup_proxy_auth(self, tab_connection: Connection) -> None:
++        """Set up proxy authentication for a tab using CDP Fetch."""
++        if not self._proxy_auth:
++            return
++        if getattr(tab_connection, "_proxy_auth_enabled", False):
++            return
++
++        username = self._proxy_auth["username"]
++        password = self._proxy_auth["password"]
++
++        async def auth_challenge_handler(event: cdp.fetch.AuthRequired) -> None:
++            asyncio.create_task(
++                tab_connection.send(
++                    cdp.fetch.continue_with_auth(
++                        request_id=event.request_id,
++                        auth_challenge_response=cdp.fetch.AuthChallengeResponse(
++                            response="ProvideCredentials",
++                            username=username,
++                            password=password,
++                        ),
++                    )
++                )
++            )
++        
++        async def req_paused(event: cdp.fetch.RequestPaused) -> None:
++            asyncio.create_task(
++                tab_connection.send(
++                    cdp.fetch.continue_request(request_id=event.request_id)
++                )
++            )
+ 
+         try:
+-            self.info = ContraDict(await self._http.get("version"), silent=True)
+-            return True
+-        except Exception:
+-            logger.debug("Could not start", exc_info=True)
+-            return False
++            if not hasattr(tab_connection, "_proxy_auth_handler_added"):
++                tab_connection.add_handler(cdp.fetch.AuthRequired, auth_challenge_handler)
++                tab_connection.add_handler(cdp.fetch.RequestPaused, req_paused)
++                setattr(tab_connection, "_proxy_auth_handler_added", True)
++            
++            await tab_connection.send(cdp.fetch.enable(handle_auth_requests=True))
++            setattr(tab_connection, "_proxy_auth_enabled", True)
++        except Exception as e:
++            logger.warning(f"[Proxy] Failed to set up CDP auth handler: {e}")
+ 
+     async def grant_all_permissions(self) -> None:
+         """
+-        grant permissions for:
+-            accessibilityEvents
+-            audioCapture
+-            backgroundSync
+-            backgroundFetch
+-            clipboardReadWrite
+-            clipboardSanitizedWrite
+-            displayCapture
+-            durableStorage
+-            geolocation
+-            idleDetection
+-            localFonts
+-            midi
+-            midiSysex
+-            nfc
+-            notifications
+-            paymentHandler
+-            periodicBackgroundSync
+-            protectedMediaIdentifier
+-            sensors
+-            storageAccess
+-            topLevelStorageAccess
+-            videoCapture
+-            videoCapturePanTiltZoom
+-            wakeLockScreen
+-            wakeLockSystem
+-            windowManagement
++        grant permissions for many browser capabilities.
+         """
+         if not self.connection:
+             raise RuntimeError("Browser not yet started. use await browser.start()")
+ 
+diff --git a/zendriver/core/config.py b/truedriver/core/config.py
+--- a/zendriver/core/config.py
++++ b/truedriver/core/config.py
+@@ -46,6 +46,7 @@ def __init__(
+         browser_connection_timeout: float = 0.25,
+         browser_connection_max_tries: int = 10,
+         user_agent: Optional[str] = None,
++        proxy: Optional[Union[str, dict]] = None,
+         **kwargs: Any,
+     ):
+         """
+@@ -68,6 +69,11 @@ def __init__(
+         :param autodiscover_targets: use autodiscovery of targets
+         :param lang: language string to use other than the default "en-US,en;q=0.9"
+         :param user_agent: custom user-agent string
++        :param proxy: proxy configuration - can be:
++                     - Simple string: "ip:port" or "http://ip:port"
++                     - With auth string: "user:pass@ip:port" or "http://user:pass@ip:port"
++                     - Dict with auth: {"server": "ip:port", "username": "user", "password": "pass"}
++                     - Dict simple: {"server": "ip:port"}
+         :param expert: when set to True, enabled "expert" mode.
+                This conveys, the inclusion of parameters: --disable-web-security ----disable-site-isolation-trials,
+                as well as some scripts and patching useful for debugging (for example, ensuring shadow-root is always in "open" mode)
+@@ -82,6 +88,7 @@ def __init__(
+         :type sandbox: bool
+         :type lang: str
+         :type user_agent: str
++        :type proxy: str | dict
+         :type kwargs: dict
+         """
+ 
+@@ -106,6 +113,7 @@ def __init__(
+         self.host = host
+         self.port = port
+         self.expert = expert
++        self.proxy = proxy
+         self._extensions: list[PathLike] = []
+ 
+         # when using posix-ish operating system and running as root
+@@ -131,16 +139,18 @@ def __init__(
+             "--homepage=about:blank",
+             "--no-pings",
+             "--password-store=basic",
+-            "--disable-infobars",
+-            "--disable-breakpad",
+-            "--disable-component-update",
+             "--disable-backgrounding-occluded-windows",
+             "--disable-renderer-backgrounding",
+             "--disable-background-networking",
+             "--disable-dev-shm-usage",
+-            "--disable-features=IsolateOrigins,DisableLoadExtensionCommandLineSwitch,site-per-process",
++            "--disable-blink-features=AutomationControlled",  #? delete
+             "--disable-session-crashed-bubble",
+             "--disable-search-engine-choice-screen",
++            "--disable-features=VizDisplayCompositor",
++            "--enable-features=NetworkService",
++            "--force-color-profile=srgb",
++            "--metrics-recording-only",
++            "--no-report-upload",
+         ]
+ 
+     @property
+@@ -210,8 +220,7 @@ def __call__(self) -> list[str]:
+         args = self._default_browser_args.copy()
+ 
+         args += ["--user-data-dir=%s" % self.user_data_dir]
+-        args += ["--disable-features=IsolateOrigins,site-per-process"]
+-        args += ["--disable-session-crashed-bubble"]
++        
+         if self.expert:
+             args += ["--disable-web-security", "--disable-site-isolation-trials"]
+         if self._browser_args:
+@@ -226,7 +235,91 @@ def __call__(self) -> list[str]:
+             args.append("--remote-debugging-host=%s" % self.host)
+         if self.port:
+             args.append("--remote-debugging-port=%s" % self.port)
++        if self.proxy:
++            proxy_server = self._parse_proxy_server()
++            if proxy_server:
++                args.append(f"--proxy-server={proxy_server}")
+         return args
++
++    def _parse_proxy_server(self) -> Optional[str]:
++        """
++        Parse proxy configuration and return proxy server string for Chrome.
++        For authenticated proxies, DO NOT include credentials; CDP will handle auth.
++        
++        Returns:
++            str: Proxy server string in format "protocol://host:port" or None
++        """
++        if not self.proxy:
++            return None
++            
++        if isinstance(self.proxy, str):
++            # Simple string format: "ip:port", "user:pass@ip:port", or "http://ip:port"
++            proxy_str = self.proxy.strip()
++            if not proxy_str:
++                return None
++                
++            # Normalize to http://host:port and strip any credentials
++            if "://" in proxy_str:
++                protocol, rest = proxy_str.split("://", 1)
++            else:
++                protocol, rest = "http", proxy_str
++
++            # Strip credentials if present
++            if "@" in rest:
++                rest = rest.split("@", 1)[1]
++            
++            return f"{protocol}://{rest}"
++            
++        elif isinstance(self.proxy, dict):
++            # Dict format: {"server": "ip:port", "username": "user", "password": "pass", "type": "http|socks5"}
++            server = self.proxy.get("server", "").strip()
++            ptype = (self.proxy.get("type") or "").strip().lower()
++            
++            if not server:
++                logger.warning("Proxy dict missing 'server' key")
++                return None
++            
++            # Clean server (remove protocol if present)
++            if "://" in server:
++                protocol, server = server.split("://", 1)
++            else:
++                protocol = ptype if ptype in {"http", "https", "socks5", "socks4"} else "http"
++            
++            # Always return without credentials; CDP handles authentication
++            return f"{protocol}://{server}"
++        else:
++            logger.warning(f"Invalid proxy format: {type(self.proxy)}")
++            return None
++
++    def get_proxy_auth(self) -> Optional[dict]:
++        """
++        Get proxy authentication credentials if available.
++        Note: With URL-encoded auth, this is mainly for compatibility.
++        
++        Returns:
++            dict: {"username": "user", "password": "pass"} or None
++        """
++        if isinstance(self.proxy, dict):
++            username = self.proxy.get("username")
++            password = self.proxy.get("password")
++            if username and password:
++                return {"username": username, "password": password}
++        elif isinstance(self.proxy, str) and "@" in self.proxy:
++            # Extract from user:pass@host:port format
++            try:
++                if "://" in self.proxy:
++                    _, rest = self.proxy.split("://", 1)
++                else:
++                    rest = self.proxy
++                
++                if "@" in rest:
++                    auth_part, _ = rest.split("@", 1)
++                    if ":" in auth_part:
++                        username, password = auth_part.split(":", 1)
++                        return {"username": username, "password": password}
++            except:
++                pass
++        return None
+ 
+     def add_argument(self, arg: str) -> None:
+         if any(
+diff --git a/zendriver/core/connection.py b/truedriver/core/connection.py
+--- a/zendriver/core/connection.py
++++ b/truedriver/core/connection.py
+@@ -202,16 +200,18 @@ def __init__(
+         self._target = target
+         self.__count__ = itertools.count(0)
+         self._owner = _owner
+-        self.websocket_url: str = websocket_url
++        self.websocket_url = websocket_url
+         self.websocket = None
+-        self.mapper: dict[int, Transaction] = {}
+-        self.handlers: dict[Any, list[Union[Callable, Awaitable]]] = (  # type: ignore
++        self.mapper = {}
++        self.handlers = (  # type: ignore
+             collections.defaultdict(list)
+         )
+         self.recv_task = None
+-        self.enabled_domains: list[Any] = []
+-        self._last_result: list[Any] = []
+-        self.listener: Listener | None = None
++        self.enabled_domains = []
++        self._last_result = []
++        self.listener = None
++        # Prevent concurrent aopen() races that can lead to multiple recv loops
++        self._aopen_lock = asyncio.Lock()
+         self.__dict__.update(**kwargs)
+ 
+     @property
+@@ -421,22 +421,24 @@ async def aopen(self) -> None:
+         :return:
+         """
+ 
+-        if self.websocket is None:
+-            try:
+-                self.websocket = await websockets.connect(
+-                    self.websocket_url,
+-                    ping_timeout=PING_TIMEOUT,
+-                    max_size=MAX_SIZE,
+-                )
++        async with self._aopen_lock:
++            if self.websocket is None:
++                try:
++                    self.websocket = await websockets.connect(
++                        self.websocket_url,
++                        ping_timeout=PING_TIMEOUT,
++                        max_size=MAX_SIZE,
++                    )
++                    # Create a fresh listener tied to this websocket
++                    self.listener = Listener(self)
++                except (Exception,) as e:
++                    logger.debug("exception during opening of websocket : %s", e)
++                    if self.listener:
++                        self.listener.cancel()
++                    raise
++            if not self.listener or not self.listener.running:
+                 self.listener = Listener(self)
+-            except (Exception,) as e:
+-                logger.debug("exception during opening of websocket : %s", e)
+-                if self.listener:
+-                    self.listener.cancel()
+-                raise
+-        if not self.listener or not self.listener.running:
+-            self.listener = Listener(self)
+-            logger.debug("\n✅  opened websocket connection to %s", self.websocket_url)
++                logger.debug("\n✅  opened websocket connection to %s", self.websocket_url)
+ 
+         # when a websocket connection is closed (either by error or on purpose)
+         # and reconnected, the registered event listeners (if any), should be
+diff --git a/zendriver/core/tab.py b/truedriver/core/tab.py
+--- a/zendriver/core/tab.py
++++ b/truedriver/core/tab.py
+@@ -142,6 +142,12 @@ def __init__(
+         self.browser = browser
+         self._dom = None
+         self._window_id = None
++        self._proxy_auth_enabled = False
++
++    async def setup_proxy_auth(self) -> None:
++        """Set up proxy authentication - delegates to browser implementation."""
++        if self.browser and hasattr(self.browser, 'setup_proxy_auth'):
++            await self.browser.setup_proxy_auth(self)
+ 
+     @property
+     def inspector_url(self) -> str:
+@@ -397,7 +403,7 @@ async def xpath(self, xpath: str, timeout: float = 2.5) -> List[Element]:  # noq
+         return items
+ 
+     async def get(
+-        self, url: str = "about:blank", new_tab: bool = False, new_window: bool = False
++        self, url: str = "about:blank", new_tab: bool = False, new_window: bool = False, timeout: Union[int, float] = 10
+     ) -> Tab:
+         """top level get. utilizes the first tab to retrieve given url.
+ 
+@@ -408,6 +414,7 @@ async def get(
+         :param url: the url to navigate to
+         :param new_tab: open new tab
+         :param new_window:  open new window
++        :param timeout: timeout in seconds for page load (time to wait for page to reach interactive state)
+         :return: Page
+         """
+         if not self.browser:
+@@ -421,6 +428,12 @@ async def get(
+             return await self.browser.get(url, new_tab, new_window)
+         else:
+             await self.send(cdp.page.navigate(url))
++            # Wait for page to load with timeout, then do normal wait for idle
++            try:
++                await self.wait_for_ready_state("interactive", timeout=timeout)
++            except asyncio.TimeoutError:
++                # Page didn't load within timeout, but continue
++                logger.warning(f"Page load timeout ({timeout}s) reached for {url}")
+             await self.wait()
+             return self
+ 
+@@ -444,7 +457,46 @@ async def query_selector_all(
+         """
+         doc: Any
+         if not _node:
+-            doc = await self.send(cdp.dom.get_document(-1, True))
++            # Check if we're in a frame context
++            current_frame = await self.get_current_frame()
++            if current_frame:
++                # Get the document for the current frame
++                frame_tree = await self.send(cdp.page.get_frame_tree())
++                
++                def find_frame_doc(frame_tree_node: cdp.page.FrameTree) -> Any:
++                    if frame_tree_node.frame.id_ == current_frame.id_:
++                        # Get the document for this frame
++                        return frame_tree_node
++                    if frame_tree_node.child_frames:
++                        for child in frame_tree_node.child_frames:
++                            result = find_frame_doc(child)
++                            if result:
++                                return result
++                    return None
++                
++                frame_node = find_frame_doc(frame_tree)
++                if frame_node:
++                    # Get the DOM document for this frame
++                    doc = await self.send(cdp.dom.get_document(-1, True))
++                    # Find the iframe element and use its content document
++                    iframe_nodes = await self.send(cdp.dom.query_selector_all(doc.node_id, "iframe"))
++                    for iframe_node_id in iframe_nodes:
++                        iframe_node = await self.send(cdp.dom.describe_node(iframe_node_id))
++                        if (hasattr(iframe_node, 'content_document') and 
++                            iframe_node.content_document and
++                            hasattr(iframe_node.content_document, 'base_url')):
++                            # Check if this iframe matches our current frame
++                            if current_frame.url in iframe_node.content_document.base_url or \
++                               iframe_node.content_document.base_url in current_frame.url:
++                                doc = iframe_node.content_document
++                                break
++                    else:
++                        # Fallback to main document if frame document not found
++                        doc = await self.send(cdp.dom.get_document(-1, True))
++                else:
++                    doc = await self.send(cdp.dom.get_document(-1, True))
++            else:
++                doc = await self.send(cdp.dom.get_document(-1, True))
+         else:
+             doc = _node
+             if _node.node_name == "IFRAME":
+@@ -503,7 +555,46 @@ async def query_selector(
+ 
+         doc: Any
+         if not _node:
+-            doc = await self.send(cdp.dom.get_document(-1, True))
++            # Check if we're in a frame context
++            current_frame = await self.get_current_frame()
++            if current_frame:
++                # Get the document for the current frame
++                frame_tree = await self.send(cdp.page.get_frame_tree())
++                
++                def find_frame_doc(frame_tree_node: cdp.page.FrameTree) -> Any:
++                    if frame_tree_node.frame.id_ == current_frame.id_:
++                        # Get the document for this frame
++                        return frame_tree_node
++                    if frame_tree_node.child_frames:
++                        for child in frame_tree_node.child_frames:
++                            result = find_frame_doc(child)
++                            if result:
++                                return result
++                    return None
++                
++                frame_node = find_frame_doc(frame_tree)
++                if frame_node:
++                    # Get the DOM document for this frame
++                    doc = await self.send(cdp.dom.get_document(-1, True))
++                    # Find the iframe element and use its content document
++                    iframe_nodes = await self.send(cdp.dom.query_selector_all(doc.node_id, "iframe"))
++                    for iframe_node_id in iframe_nodes:
++                        iframe_node = await self.send(cdp.dom.describe_node(iframe_node_id))
++                        if (hasattr(iframe_node, 'content_document') and 
++                            iframe_node.content_document and
++                            hasattr(iframe_node.content_document, 'base_url')):
++                            # Check if this iframe matches our current frame
++                            if current_frame.url in iframe_node.content_document.base_url or \
++                               iframe_node.content_document.base_url in current_frame.url:
++                                doc = iframe_node.content_document
++                                break
++                    else:
++                        # Fallback to main document if frame document not found
++                        doc = await self.send(cdp.dom.get_document(-1, True))
++                else:
++                    doc = await self.send(cdp.dom.get_document(-1, True))
++            else:
++                doc = await self.send(cdp.dom.get_document(-1, True))
+         else:
+             doc = _node
+             if _node.node_name == "IFRAME":
+@@ -718,6 +809,9 @@ async def evaluate(
+         | None
+         | typing.Tuple[cdp.runtime.RemoteObject, cdp.runtime.ExceptionDetails | None]
+     ):
++        # Get execution context for current frame
++        execution_context_id = self._get_execution_context_for_evaluate()
++        
+         remote_object, errors = await self.send(
+             cdp.runtime.evaluate(
+                 expression=expression,
+@@ -725,6 +819,7 @@ async def evaluate(
+                 await_promise=await_promise,
+                 return_by_value=return_by_value,
+                 allow_unsafe_eval_blocked_by_csp=True,
++                context_id=execution_context_id,
+             )
+         )
+         if errors:
+@@ -1758,5 +1853,174 @@ async def set_user_agent(
+             )
+         )
++
++    async def get_frames(self) -> List[cdp.page.Frame]:
++        """
++        Get all frames in the current page.
++        
++        :return: List of frames
++        :rtype: List[cdp.page.Frame]
++        """
++        frame_tree = await self.send(cdp.page.get_frame_tree())
++        frames = []
++        
++        def collect_frames(frame_tree_node: cdp.page.FrameTree) -> None:
++            frames.append(frame_tree_node.frame)
++            if frame_tree_node.child_frames:
++                for child in frame_tree_node.child_frames:
++                    collect_frames(child)
++        
++        collect_frames(frame_tree)
++        return frames
++
++    async def find_frame_by_url(self, url_pattern: str) -> Optional[cdp.page.Frame]:
++        """
++        Find a frame by URL pattern.
++        
++        :param url_pattern: URL pattern to search for (supports regex)
++        :type url_pattern: str
++        :return: Frame if found, None otherwise
++        :rtype: Optional[cdp.page.Frame]
++        """
++        frames = await self.get_frames()
++        import re
++        
++        for frame in frames:
++            if re.search(url_pattern, frame.url):
++                return frame
++        return None
++
++    async def find_frame_by_name(self, name: str) -> Optional[cdp.page.Frame]:
++        """
++        Find a frame by name attribute.
++        
++        :param name: Frame name to search for
++        :type name: str
++        :return: Frame if found, None otherwise
++        :rtype: Optional[cdp.page.Frame]
++        """
++        frames = await self.get_frames()
++        
++        for frame in frames:
++            if frame.name == name:
++                return frame
++        return None
++
++    async def switch_to_frame(self, frame: Union[cdp.page.Frame, str, Element]) -> None:
++        """
++        Switch to a specific frame for subsequent operations.
++        
++        :param frame: Frame to switch to - can be Frame object, frame ID string, frame name, URL pattern, or iframe Element
++        :type frame: Union[cdp.page.Frame, str, Element]
++        """
++        if isinstance(frame, str):
++            # Try to find frame by name first, then by URL pattern
++            found_frame = await self.find_frame_by_name(frame)
++            if not found_frame:
++                found_frame = await self.find_frame_by_url(frame)
++            if not found_frame:
++                raise ValueError(f"Frame not found: {frame}")
++            frame = found_frame
++        elif isinstance(frame, element.Element):
++            # Get the frame ID from the iframe element
++            frame_id = await frame.get_attribute("id")
++            if not frame_id:
++                # Try to get the frame by matching the iframe src with frame URLs
++                src = await frame.get_attribute("src")
++                if src:
++                    found_frame = await self.find_frame_by_url(src)
++                    if found_frame:
++                        frame = found_frame
++                    else:
++                        raise ValueError("Could not determine frame from iframe element")
++                else:
++                    raise ValueError("Iframe element has no id or src attribute")
++            else:
++                found_frame = await self.find_frame_by_name(frame_id)
++                if found_frame:
++                    frame = found_frame
++                else:
++                    raise ValueError(f"Frame not found with id: {frame_id}")
++        
++        if not isinstance(frame, cdp.page.Frame):
++            raise ValueError("Invalid frame type provided")
++        
++        # Store the current frame context
++        self._current_frame_id = frame.id_
++        
++        # Enable Runtime domain to get execution contexts
++        await self.send(cdp.runtime.enable())
++        
++        # Get execution contexts and find the one for this frame
++        try:
++            contexts = await self.send(cdp.runtime.get_execution_contexts())
++            frame_context = None
++            
++            for context in contexts:
++                if hasattr(context, 'frame_id') and context.frame_id == frame.id_:
++                    frame_context = context
++                    break
++                # Some contexts might not have frame_id, so we check the name/origin
++                elif (hasattr(context, 'origin') and context.origin == frame.security_origin) or \
++                     (hasattr(context, 'name') and frame.name and context.name == frame.name):
++                    frame_context = context
++                    break
++            
++            if frame_context:
++                self._current_execution_context_id = frame_context.id_
++            else:
++                # If no specific context found, we'll use the frame ID for subsequent operations
++                self._current_execution_context_id = None
++                
++        except Exception as e:
++            logger.warning(f"Could not get execution context for frame {frame.id_}: {e}")
++            self._current_execution_context_id = None
++
++    async def switch_to_main_frame(self) -> None:
++        """
++        Switch back to the main frame.
++        """
++        self._current_frame_id = None
++        self._current_execution_context_id = None
++
++    async def switch_to_frame_by_index(self, index: int) -> None:
++        """
++        Switch to a frame by its index.
++        
++        :param index: Index of the frame (0-based)
++        :type index: int
++        """
++        frames = await self.get_frames()
++        if index < 0 or index >= len(frames):
++            raise IndexError(f"Frame index {index} out of range. Available frames: {len(frames)}")
++        
++        await self.switch_to_frame(frames[index])
++
++    async def get_current_frame(self) -> Optional[cdp.page.Frame]:
++        """
++        Get the currently active frame.
++        
++        :return: Current frame or None if in main frame
++        :rtype: Optional[cdp.page.Frame]
++        """
++        if not hasattr(self, '_current_frame_id') or self._current_frame_id is None:
++            return None
++        
++        frames = await self.get_frames()
++        for frame in frames:
++            if frame.id_ == self._current_frame_id:
++                return frame
++        return None
++
++    def _get_execution_context_for_evaluate(self) -> Optional[cdp.runtime.ExecutionContextId]:
++        """
++        Get the execution context ID for the current frame.
++        
++        :return: Execution context ID or None for main frame
++        :rtype: Optional[cdp.runtime.ExecutionContextId]
++        """
++        if hasattr(self, '_current_execution_context_id'):
++            return self._current_execution_context_id
++        return None
+ 
+     async def __call__(
+         self,
+diff --git a/zendriver/core/util.py b/truedriver/core/util.py
+--- a/zendriver/core/util.py
++++ b/truedriver/core/util.py
+@@ -41,6 +41,7 @@ async def start(
+     port: Optional[int] = None,
+     expert: Optional[bool] = None,
+     user_agent: Optional[str] = None,
++    proxy: Optional[Union[str, dict]] = None,
+     **kwargs: Any,
+ ) -> Browser:
+     """
+@@ -85,5 +86,12 @@ async def start(
+     :param user_agent: if set, this will be used as the user agent for the browser.
+     :type user_agent: str | None
++
++    :param proxy: proxy configuration - can be:
++                 - Simple string: "ip:port" or "http://ip:port"
++                 - With auth string: "user:pass@ip:port" or "http://user:pass@ip:port"  
++                 - Dict with auth: {"server": "ip:port", "username": "user", "password": "pass"}
++                 - Dict simple: {"server": "ip:port"}
++    :type proxy: str | dict | None
+ 
+     :return:
+     """
+@@ -100,6 +108,7 @@ async def start(
+             port=port,
+             expert=expert,
+             user_agent=user_agent,
++            proxy=proxy,
+             **kwargs,
+         )
+     from .browser import Browser

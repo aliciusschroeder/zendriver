@@ -92,3 +92,4 @@ venv.bak/
 
 # Test failure artifacts
 test-artifacts/
+.mypy_cache/
