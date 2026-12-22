@@ -1,6 +1,7 @@
 import asyncio
 import gc
 import pathlib
+import urllib.parse
 from collections.abc import Awaitable, Callable, Coroutine, Generator
 from typing import Any
 
@@ -1056,6 +1057,197 @@ async def test_evaluate_return_by_value_falsy(browser: zd.Browser) -> None:
     assert await tab.evaluate(expr_template % "#zero") == 0
     assert await tab.evaluate(expr_template % "#empty_array") == []
     assert await tab.evaluate(expr_template % "#null") is None
+
+
+@pytest.mark.parametrize(
+    "expression, expected",
+    [
+        ("() => 1 + 1", 2),
+        ("\n  () => {\n    return 'multi line';\n  };\n", "multi line"),
+        ("() => 3 // comment", 3),
+        ("() => ({a: [1]})", {"a": [1]}),
+        ("unused => 4", 4),
+        ("({a} = {a: 5}, [b] = [(1)]) => a + b", 6),
+        # these are not functions, although they contain or start with one
+        ("(() => 7)()", 7),
+        ("() => 1, 8", 8),
+        ("() => {}; 9", 9),
+    ],
+)
+async def test_evaluate_calls_arrow_function(
+    browser: zd.Browser, expression: str, expected: Any
+) -> None:
+    tab = browser.main_tab
+    assert tab is not None
+
+    assert await tab.evaluate(expression) == expected
+
+
+async def test_evaluate_calls_async_arrow_function(browser: zd.Browser) -> None:
+    tab = browser.main_tab
+    assert tab is not None
+
+    assert await tab.evaluate("async () => 1", await_promise=True) == 1
+
+
+async def test_evaluate_calls_arrow_function_once(browser: zd.Browser) -> None:
+    tab = browser.main_tab
+    assert tab is not None
+    await tab.evaluate("window.calls = 0")
+
+    assert await tab.evaluate("() => ++window.calls") == 1
+    assert await tab.evaluate("window.calls") == 1
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "window.assigned = () => { window.called = true }",
+        "(window.assigned = () => { window.called = true })",
+        "(() => () => { window.called = true })()",
+    ],
+)
+async def test_evaluate_does_not_call_other_function_results(
+    browser: zd.Browser, expression: str
+) -> None:
+    tab = browser.main_tab
+    assert tab is not None
+
+    await tab.evaluate(expression)
+
+    assert await tab.evaluate("window.called") is None
+
+
+@pytest.mark.parametrize(
+    "function, args, expected",
+    [
+        ("(a, b) => a + b.c", [1, {"c": 2}], 3),
+        ("function (text) { return text }", ['it\'s "</script>"\n\u2028'], None),
+        ("function named(...args) { return args }", [None, True, 1.5, []], None),
+        ("() => 'no arguments'", [], "no arguments"),
+    ],
+)
+async def test_evaluate_passes_arguments(
+    browser: zd.Browser, function: str, args: list[Any], expected: Any
+) -> None:
+    tab = browser.main_tab
+    assert tab is not None
+
+    if expected is None:  # the function returns its arguments
+        expected = args if len(args) > 1 else args[0]
+    assert await tab.evaluate(function, args=args) == expected
+
+
+async def test_evaluate_raises_error_of_function(browser: zd.Browser) -> None:
+    tab = browser.main_tab
+    assert tab is not None
+
+    with pytest.raises(ProtocolException, match="boom"):
+        await tab.evaluate("() => { throw new Error('boom') }")
+
+
+def html_url(html: str) -> str:
+    return "data:text/html," + urllib.parse.quote(html)
+
+
+async def test_add_init_script_runs_before_the_page(browser: zd.Browser) -> None:
+    url = html_url("<script>window.seen = window.early</script>")
+    tab = await browser.get("about:blank", new_tab=True)
+
+    identifier = await tab.add_init_script("window.early = 'init script'")
+
+    assert await tab.evaluate("window.early") is None
+    await tab.get(url)
+    assert await tab.wait_for_function("window.seen") == "init script"
+
+    await tab.evaluate("window.stale = true")
+    await tab.reload()
+    await tab.wait_for_function("!window.stale && document.readyState === 'complete'")
+    assert await tab.evaluate("window.seen") == "init script"
+
+    await tab.send(zd.cdp.page.remove_script_to_evaluate_on_new_document(identifier))
+    await tab.evaluate("window.stale = true")
+    await tab.reload()
+    await tab.wait_for_function("!window.stale && document.readyState === 'complete'")
+    assert await tab.evaluate("window.seen") is None
+
+
+@pytest.mark.parametrize(
+    "expression, args, expected",
+    [
+        ("window.ready && 'expression'", (), "expression"),
+        ("() => window.ready && 'function'", (), "function"),
+        ("async () => window.ready && 'async function'", (), "async function"),
+        ("function (n) { return window.ready && n + 1 }", (1,), 2),
+        ("(a, b) => window.ready && [a, b];", ("x", {"y": 1}), ["x", {"y": 1}]),
+        # truthy in javascript, but not in python
+        ("window.ready && []", (), []),
+        # the names used by the implementation are not visible to the expression
+        ("window.ready && value", (), "global value"),
+    ],
+)
+async def test_wait_for_function_returns_truthy_value(
+    browser: zd.Browser, expression: str, args: tuple[Any, ...], expected: Any
+) -> None:
+    tab = browser.main_tab
+    assert tab is not None
+    await tab.evaluate(
+        "window.value = 'global value'; setTimeout(() => { window.ready = true }, 300)"
+    )
+
+    assert await tab.wait_for_function(expression, 5, args=args) == expected
+
+
+async def test_wait_for_function_times_out(browser: zd.Browser) -> None:
+    tab = browser.main_tab
+    assert tab is not None
+
+    with pytest.raises(asyncio.TimeoutError, match="window.never"):
+        await tab.wait_for_function("window.never", timeout=0.3)
+    # a promise which never resolves is cut off as well
+    with pytest.raises(asyncio.TimeoutError, match="Promise"):
+        await tab.wait_for_function("new Promise(() => {})", timeout=0.3)
+
+
+async def test_wait_for_function_raises_error_of_script(browser: zd.Browser) -> None:
+    tab = browser.main_tab
+    assert tab is not None
+
+    with pytest.raises(ProtocolException, match="boom"):
+        await tab.wait_for_function("() => { throw new Error('boom') }")
+
+
+async def test_wait_for_function_keeps_waiting_across_navigation(
+    browser: zd.Browser,
+) -> None:
+    tab = browser.main_tab
+    assert tab is not None
+    await tab.get("about:blank")
+
+    # the promise is still pending on the old page when it navigates away
+    waiting = asyncio.create_task(
+        tab.wait_for_function(
+            "window.arrived || new Promise(resolve => setTimeout(resolve, 5000))"
+        )
+    )
+    await asyncio.sleep(0.3)
+    assert not waiting.done()
+    await tab.send(
+        zd.cdp.page.navigate(html_url("<script>window.arrived = 'yes'</script>"))
+    )
+
+    assert await asyncio.wait_for(waiting, 4) == "yes"
+
+
+async def test_wait_for_function_raises_when_tab_is_closed(browser: zd.Browser) -> None:
+    tab = await browser.get("about:blank", new_tab=True)
+
+    waiting = asyncio.create_task(tab.wait_for_function("window.never", timeout=30))
+    await asyncio.sleep(0.3)
+    await tab.close()
+
+    with pytest.raises(ProtocolException):
+        await asyncio.wait_for(waiting, 5)
 
 
 async def test_evaluate_stress_test_complex_objects(browser: zd.Browser) -> None:

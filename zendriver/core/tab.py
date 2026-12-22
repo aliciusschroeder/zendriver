@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import datetime
+import json
 import logging
 import pathlib
 import re
@@ -19,6 +20,7 @@ from typing import (
     List,
     Literal,
     Optional,
+    Sequence,
     Tuple,
     TypeVar,
     Union,
@@ -79,6 +81,19 @@ T = TypeVar("T")
 # seconds a polling attempt started before the deadline gets to finish
 _POLL_GRACE = 0.5
 
+# an expression which starts as an arrow function, such as "async (a, b) => ..."
+_ARROW_FUNCTION = re.compile(
+    r"\s*(?:async\b\s*)?(?:[A-Za-z_$][\w$]*|\((?:[^()]|\([^()]*\))*\))\s*=>"
+)
+
+# what chrome answers when the page navigates while it evaluates an expression
+_NAVIGATION_ERRORS = (
+    "Inspected target navigated or closed",
+    "Execution context was destroyed",
+    "Cannot find context with specified id",
+    "Cannot find default execution context",
+)
+
 
 async def _poll_with_timeout(
     poll: Awaitable[T], timeout: Union[int, float], message: str
@@ -100,6 +115,15 @@ async def _poll_with_timeout(
         return await _wait_for(poll, timeout + _POLL_GRACE)
     except asyncio.TimeoutError:
         raise asyncio.TimeoutError(message) from None
+
+
+def _js_operand(expression: str) -> str:
+    """parenthesizes an expression, which may end with a semicolon or a line comment"""
+    return f"({expression.rstrip().rstrip(';')}\n)"
+
+
+def _js_call(function: str, args: Sequence[JsonValue] = ()) -> str:
+    return f"{_js_operand(function)}({', '.join(map(json.dumps, args))})"
 
 
 class Tab(Connection):
@@ -1024,9 +1048,82 @@ class Tab(Connection):
         )
         self._invalidate_dom_document()
 
+    async def add_init_script(self, script: str) -> cdp.page.ScriptIdentifier:
+        """
+        runs a script in every document this tab loads from now on, before any script of
+        the page itself. the document which is already loaded is not affected.
+
+        to run it in the first page of a new tab too, open the tab empty:
+
+        .. code-block::
+
+            tab = await browser.get("about:blank", new_tab=True)
+            await tab.add_init_script("window.startedAt = Date.now()")
+            await tab.get("https://example.com")
+
+        the script also runs in iframes, except for out-of-process ones (see :py:meth:`get_frames`).
+
+        :param script: javascript source code
+        :return: identifier to remove the script again with
+            ``tab.send(cdp.page.remove_script_to_evaluate_on_new_document(identifier))``
+        """
+        # chrome accepts the script without the page domain too, but never runs it then
+        await self.send(cdp.page.enable())
+        return await self.send(
+            cdp.page.add_script_to_evaluate_on_new_document(source=script)
+        )
+
     async def evaluate(
-        self, expression: str, await_promise: bool = False, return_by_value: bool = True
+        self,
+        expression: str,
+        await_promise: bool = False,
+        return_by_value: bool = True,
+        *,
+        args: Sequence[JsonValue] | None = None,
     ) -> JsonValue:
+        """
+        evaluates javascript in the page and returns the result.
+
+        .. code-block::
+
+            await tab.evaluate("document.title")
+            await tab.evaluate("() => document.title")
+            await tab.evaluate("(a, b) => a + b", args=[1, 2])
+
+        :param expression: a javascript expression, or an arrow function to call
+        :param await_promise: when True, waits for a returned promise to resolve, as needed to get
+            the result of an async function
+        :param return_by_value: when False, returns the deep serialized value instead of the plain one
+        :param args: arguments to call the expression with, which then has to be a function of any
+            kind. they are passed as JSON
+        :raises ProtocolException: when the script throws an error
+        """
+        if args is not None:
+            expression = _js_call(expression, args)
+        remote_object = await self._evaluate(expression, await_promise, return_by_value)
+        if (
+            remote_object.type_ == "function"
+            and args is None
+            and _ARROW_FUNCTION.match(expression)
+        ):
+            # evaluating the function itself had no effect. it is only called now, and not
+            # wrapped beforehand, because a script may start with an arrow function as well
+            remote_object = await self._evaluate(
+                _js_call(expression), await_promise, return_by_value
+            )
+
+        if return_by_value:
+            return cast(JsonValue, remote_object.value)
+        # deep_serialized_value is guaranteed to be present when
+        # serialization_options.serialization="deep"
+        return cast(
+            JsonValue,
+            cast(DeepSerializedValue, remote_object.deep_serialized_value).value,
+        )
+
+    async def _evaluate(
+        self, expression: str, await_promise: bool, return_by_value: bool
+    ) -> cdp.runtime.RemoteObject:
         ser: cdp.runtime.SerializationOptions | None = None
         if not return_by_value:
             ser = cdp.runtime.SerializationOptions(
@@ -1047,15 +1144,7 @@ class Tab(Connection):
         )
         if errors:
             raise ProtocolException(errors)
-
-        if return_by_value:
-            return cast(JsonValue, remote_object.value)
-        # deep_serialized_value is guaranteed to be present when
-        # serialization_options.serialization="deep"
-        return cast(
-            JsonValue,
-            cast(DeepSerializedValue, remote_object.deep_serialized_value).value,
-        )
+        return remote_object
 
     @overload
     async def js_dumps(
@@ -1558,6 +1647,65 @@ class Tab(Connection):
                     return item
 
             raise asyncio.TimeoutError(message)
+
+        return await _poll_with_timeout(_poll(), timeout, message)
+
+    async def wait_for_function(
+        self,
+        expression: str,
+        timeout: Union[int, float] = 10,
+        *,
+        args: Sequence[JsonValue] = (),
+        interval: float = 0.1,
+    ) -> JsonValue:
+        """
+        waits until javascript returns a truthy value, and returns that value.
+        keeps waiting when the page navigates in the meantime.
+
+        .. code-block::
+
+            await tab.wait_for_function("window.results?.length")
+            await tab.wait_for_function("n => document.querySelectorAll('li').length >= n", args=[5])
+
+        :param expression: a javascript expression, or a function to call. a returned promise is awaited.
+            the value has to be serializable as JSON, so check for an element with ``!!document.querySelector(...)``
+        :param timeout: raise timeout exception when after this many seconds the value is still falsy
+        :param args: arguments to call the function with. they are passed as JSON
+        :param interval: seconds between two evaluations
+        :raises asyncio.TimeoutError:
+        :raises ProtocolException: when the script throws an error
+        """
+        loop = asyncio.get_running_loop()
+        start_time = loop.time()
+        message = f"Timeout ({timeout}s) waiting for function: '{expression}'"
+        # the expression is an argument, so that it can not see the names used here
+        script = (
+            "(async (value, ...args) => {"
+            " if (typeof value === 'function') value = value(...args);"
+            " value = await value;"
+            " return value ? [value] : null;"
+            f" }})({', '.join([_js_operand(expression), *map(json.dumps, args)])})"
+        )
+
+        async def _poll() -> JsonValue:
+            while True:
+                try:
+                    result = (await self._evaluate(script, True, True)).value
+                except ProtocolException as e:
+                    if not (e.message or "").startswith(_NAVIGATION_ERRORS):
+                        raise
+                    logger.debug("page navigated while waiting for a function")
+                    result = None
+                if result:
+                    return cast(JsonValue, result[0])
+
+                if loop.time() - start_time > timeout:
+                    raise asyncio.TimeoutError(message)
+
+                # the last attempt is made at the deadline
+                await asyncio.sleep(
+                    max(0, min(interval, start_time + timeout - loop.time()))
+                )
 
         return await _poll_with_timeout(_poll(), timeout, message)
 
