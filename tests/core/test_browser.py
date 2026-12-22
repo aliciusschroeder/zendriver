@@ -1486,6 +1486,27 @@ async def test_get_navigates_first_tab_of_launched_browser(browser: zd.Browser) 
     assert browser.tabs == [initial_tab]
 
 
+async def test_emulate_focus_keeps_background_tabs_running(
+    create_browser: type[CreateBrowser], headless: bool
+) -> None:
+    ticking_page = (
+        "data:text/html,<script>let ticks = 0; setInterval(() => ticks++, 50)</script>"
+    )
+    browser_context = create_browser(headless=headless)
+    browser_context.config.emulate_focus = True
+    async with browser_context as browser:
+        tabs = [await browser.get(ticking_page, new_tab=True) for _ in range(3)]
+        # no command is sent to the tabs in the meantime
+        await asyncio.sleep(2)
+
+        for tab in tabs:
+            # chrome runs the timer of a background tab once per second
+            assert await tab.evaluate("ticks > 20"), "the tab was throttled"
+            assert await tab.evaluate(
+                "[document.visibilityState, document.hasFocus()]"
+            ) == ["visible", True]
+
+
 async def test_add_extension_loads_extension(
     create_browser: type[CreateBrowser], headless: bool
 ) -> None:

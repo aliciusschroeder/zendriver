@@ -29,6 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `Config(emulate_focus=True)`, or `zendriver.start(emulate_focus=True)`, keeps background tabs running at full speed, so that several tabs can work in parallel. Without it, Chrome runs their timers at most once per second and stops their animation frames
+
 ### Changed
 
 - A command whose response zendriver cannot parse, for example a field or enum value from a newer Chrome than the bundled protocol, now raises `ProtocolException` with the parse error as its `__cause__`, instead of the parse error itself

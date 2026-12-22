@@ -553,6 +553,7 @@ class Browser:
                 )
                 connection = await self._get_tab(target_id)
                 connection.browser = self
+                await self._emulate_focus(connection)
                 return connection
 
             if new_tab or new_window:
@@ -609,6 +610,14 @@ class Browser:
     async def _close_download_tab(self, connection: tab.Tab) -> None:
         await connection.close()
         raise _target_closed_error(connection.target_id)
+
+    async def _emulate_focus(self, connection: tab.Tab) -> None:
+        """
+        the settings of a tab are applied when a command is first sent to it, which
+        for a tab that was only opened may be long after it went to the background
+        """
+        if self.config.emulate_focus:
+            await connection.update_target()
 
     def _get_reusable_tabs(self) -> List[tab.Tab]:
         """the open tabs get() may navigate, which excludes those of someone else"""
@@ -819,6 +828,7 @@ class Browser:
         connection = await self._get_tab(target_id)
         if self._should_open_blank_tab(url):
             await connection.send(cdp.page.navigate(url))
+        await self._emulate_focus(connection)
         return connection
 
     async def start(self) -> Browser:
