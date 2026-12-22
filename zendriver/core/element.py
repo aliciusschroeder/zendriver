@@ -564,6 +564,25 @@ class Element:
             return typing.cast(JsonValue, remote_object.value)
         return remote_object
 
+    async def is_visible(self) -> bool:
+        """
+        whether the element takes up space on the page and is not hidden by css, such as with
+        ``display: none`` or ``visibility: hidden``. an element which is transparent, covered by
+        another one or scrolled out of view still counts as visible.
+        """
+        return bool(
+            await self.apply(
+                """
+                (elem) => {
+                    if (!elem.checkVisibility()) return false;
+                    if (getComputedStyle(elem).visibility !== "visible") return false;
+                    const rect = elem.getBoundingClientRect();
+                    return rect.width > 0 && rect.height > 0;
+                }
+                """
+            )
+        )
+
     async def get_position(self, abs: bool = False) -> Position | None:
         if not self._remote_object or not self.parent or not self.object_id:
             self._remote_object = await self._tab.send(

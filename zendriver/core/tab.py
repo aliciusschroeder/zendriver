@@ -126,6 +126,15 @@ def _js_call(function: str, args: Sequence[JsonValue] = ()) -> str:
     return f"{_js_operand(function)}({', '.join(map(json.dumps, args))})"
 
 
+async def _is_visible(item: Element) -> bool:
+    try:
+        return await item.is_visible()
+    except ProtocolException:
+        # the page removed the element in the meantime
+        logger.debug("could not check visibility of %s", item, exc_info=True)
+        return False
+
+
 class Tab(Connection):
     """
     :ref:`tab` is the controlling mechanism/connection to a 'target',
@@ -504,6 +513,7 @@ class Tab(Connection):
         selector: str,
         timeout: Union[int, float] = 10,
         include_frames: bool = False,
+        visible: bool = False,
     ) -> Element:
         """
         find single element by css selector.
@@ -512,25 +522,29 @@ class Tab(Connection):
         :param selector: css selector, eg a[href], button[class*=close], a > img[src]
         :param timeout: raise timeout exception when after this many seconds nothing is found.
         :param include_frames: whether to also search iframes, including out-of-process iframes (see :py:meth:`get_frames`).
+        :param visible: whether to skip elements which are not visible (see :py:meth:`Element.is_visible`),
+            for pages which keep a hidden copy of an element
         """
         loop = asyncio.get_running_loop()
         start_time = loop.time()
 
         selector = selector.strip()
-        message = (
-            f"Timeout ({timeout}s) waiting for element with selector: '{selector}'"
-        )
+        message = f"Timeout ({timeout}s) waiting for {'visible ' if visible else ''}element with selector: '{selector}'"
 
         async def _poll() -> Element:
             while True:
-                if include_frames:
-                    items = await self._query_selector_all_with_frames(selector)
-                    if items:
-                        return items[0]
+                if include_frames or visible:
+                    if include_frames:
+                        items = await self._query_selector_all_with_frames(selector)
+                    else:
+                        items = await self.query_selector_all(selector)
+                    for item in items:
+                        if not visible or await _is_visible(item):
+                            return item
                 else:
-                    item = await self.query_selector(selector)
-                    if item:
-                        return item
+                    first_item = await self.query_selector(selector)
+                    if first_item:
+                        return first_item
 
                 if loop.time() - start_time > timeout:
                     raise asyncio.TimeoutError(message)
@@ -585,6 +599,7 @@ class Tab(Connection):
         selector: str,
         timeout: Union[int, float] = 10,
         include_frames: bool = False,
+        visible: bool = False,
     ) -> List[Element]:
         """
         find multiple elements by css selector.
@@ -594,14 +609,13 @@ class Tab(Connection):
         :param selector: css selector, eg a[href], button[class*=close], a > img[src]
         :param timeout: raise timeout exception when after this many seconds nothing is found.
         :param include_frames: whether to include results in iframes, including out-of-process iframes (see :py:meth:`get_frames`).
+        :param visible: whether to skip elements which are not visible (see :py:meth:`Element.is_visible`)
         """
 
         loop = asyncio.get_running_loop()
         now = loop.time()
         selector = selector.strip()
-        message = (
-            f"Timeout ({timeout}s) waiting for any element with selector: '{selector}'"
-        )
+        message = f"Timeout ({timeout}s) waiting for any {'visible ' if visible else ''}element with selector: '{selector}'"
 
         async def _poll() -> List[Element]:
             while True:
@@ -610,6 +624,8 @@ class Tab(Connection):
                 else:
                     items = await self.query_selector_all(selector)
 
+                if visible:
+                    items = [item for item in items if await _is_visible(item)]
                 if items:
                     return items
 

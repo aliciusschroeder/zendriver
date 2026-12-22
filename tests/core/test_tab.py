@@ -1250,6 +1250,69 @@ async def test_wait_for_function_raises_when_tab_is_closed(browser: zd.Browser) 
         await asyncio.wait_for(waiting, 5)
 
 
+HIDDEN_COPIES = """
+<input name="date" value="display" style="display: none">
+<div style="display: none"><input name="date" value="parent"></div>
+<input name="date" value="visibility" style="visibility: hidden">
+<div style="width: 0; height: 0; overflow: hidden"><input name="date" value="size"
+    style="width: 0; height: 0; padding: 0; border: 0"></div>
+"""
+
+
+async def test_select_visible_skips_hidden_elements(browser: zd.Browser) -> None:
+    tab = await browser.get(
+        html_url(
+            HIDDEN_COPIES
+            + '<input name="date" value="first"><input name="date" value="second">'
+            # below the visible part of the page
+            + '<input name="date" value="third" style="margin-top: 5000px">'
+        )
+    )
+    await tab.wait_for_ready_state("complete")
+
+    assert (await tab.select("[name=date]")).value == "display"
+    assert (await tab.select("[name=date]", visible=True)).value == "first"
+    assert [
+        item.value for item in await tab.select_all("[name=date]", visible=True)
+    ] == ["first", "second", "third"]
+    assert [
+        await item.is_visible() for item in await tab.select_all("[name=date]")
+    ] == [False, False, False, False, True, True, True]
+
+
+async def test_select_visible_waits_for_element_to_be_shown(
+    browser: zd.Browser,
+) -> None:
+    tab = await browser.get(html_url(HIDDEN_COPIES))
+    await tab.wait_for_ready_state("complete")
+
+    with pytest.raises(asyncio.TimeoutError, match="visible element"):
+        await tab.select("[name=date]", timeout=0.3, visible=True)
+    with pytest.raises(asyncio.TimeoutError, match="visible element"):
+        await tab.select_all("[name=date]", timeout=0.3, visible=True)
+
+    await tab.evaluate(
+        """setTimeout(() => {
+            document.querySelector("[value=visibility]").style.visibility = "visible"
+        }, 600)"""
+    )
+    assert (await tab.select("[name=date]", visible=True)).value == "visibility"
+
+
+async def test_select_visible_searches_frames(browser: zd.Browser) -> None:
+    tab = await browser.get(
+        html_url(
+            """<iframe style="display: none" srcdoc="<p>hidden frame</p>"></iframe>
+            <iframe srcdoc="<p hidden>hidden</p><p>visible</p>"></iframe>"""
+        )
+    )
+    await tab.wait_for_ready_state("complete")
+
+    item = await tab.select("p", include_frames=True, visible=True)
+
+    assert item.text == "visible"
+
+
 async def test_evaluate_stress_test_complex_objects(browser: zd.Browser) -> None:
     tab = await browser.get(sample_file("complex_object.html"))
     await tab.wait_for_ready_state("complete")

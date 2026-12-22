@@ -34,6 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Tab.evaluate()` can pass arguments to a function: `tab.evaluate("(a, b) => a + b", args=[1, 2])`
 - `Tab.wait_for_function()` waits until javascript returns a truthy value, also across navigations, and returns that value
 - `Tab.add_init_script()` runs a script in every new document before the scripts of the page. Unlike sending `cdp.page.add_script_to_evaluate_on_new_document()` alone, it also enables the page domain, without which Chrome accepts the script but never runs it
+- `Tab.select()` and `Tab.select_all()` accept `visible=True` to skip hidden elements, for pages which keep a hidden copy of an element. `Element.is_visible()` checks a single element
 
 ### Changed
 
