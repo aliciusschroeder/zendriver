@@ -1433,6 +1433,59 @@ async def test_start_connects_to_existing_browser_by_host_name(
     await remote.stop()
 
 
+async def test_stop_leaves_attached_browser_running(browser: zd.Browser) -> None:
+    tab = browser.main_tab
+    assert tab is not None
+    process = browser._process
+    assert process is not None
+    remote = await zd.start(host="127.0.0.1", port=browser.config.port)
+
+    await remote.stop()
+
+    assert remote.connection is not None and remote.connection.closed
+    assert remote not in util.get_registered_instances()
+    # a browser which was told to close takes a moment to exit
+    for _ in range(10):
+        assert process.poll() is None, "the attached browser was closed"
+        await asyncio.sleep(0.1)
+    assert await tab.evaluate("1 + 1") == 2
+
+
+@pytest.mark.parametrize("autodiscover_targets", [True, False])
+async def test_get_does_not_navigate_existing_tabs_of_attached_browser(
+    browser: zd.Browser, autodiscover_targets: bool
+) -> None:
+    existing_tab = await browser.get(sample_file("groceries.html"))
+    config = zd.Config(host="127.0.0.1", port=browser.config.port)
+    config.autodiscover_targets = autodiscover_targets
+    remote = await zd.start(config)
+
+    tab = await remote.get(sample_file("profile.html"))
+    # the tab opened for the first call is reused, as in a launched browser
+    same_tab = await remote.get(sample_file("simple_editor.html"))
+
+    assert same_tab.target_id == tab.target_id != existing_tab.target_id
+    assert len(remote.tabs) == 2
+    assert str(await tab.evaluate("location.href")).endswith("simple_editor.html")
+    existing_url = await existing_tab.evaluate("location.href")
+    assert existing_url == sample_file("groceries.html")
+
+    # once it is closed, a new one is opened
+    await tab.close()
+    another_tab = await remote.get(sample_file("profile.html"))
+
+    assert another_tab.target_id not in (tab.target_id, existing_tab.target_id)
+    assert await existing_tab.evaluate("location.href") == existing_url
+    await remote.stop()
+
+
+async def test_get_navigates_first_tab_of_launched_browser(browser: zd.Browser) -> None:
+    initial_tab = browser.main_tab
+
+    assert await browser.get(sample_file("groceries.html")) is initial_tab
+    assert browser.tabs == [initial_tab]
+
+
 async def test_add_extension_loads_extension(
     create_browser: type[CreateBrowser], headless: bool
 ) -> None:

@@ -294,6 +294,10 @@ class Browser:
         self._is_updating = asyncio.Event()
         self.connection = None
         self._proxy_forwarders: List[ProxyForwarder] = []
+        self._attached = False
+        """whether start() attached to a running browser instead of launching one"""
+        self._opened_target_ids: set[cdp.target.TargetID] = set()
+        """targets opened by get(), the only ones it reuses in an attached browser"""
         self._headless_user_agent: (
             tuple[str, cdp.emulation.UserAgentMetadata] | None
         ) = None
@@ -456,6 +460,11 @@ class Browser:
         this function handles waits/sleeps and detects when DOM events fired, so it's the safest
         way of navigating.
 
+        in a browser zendriver attached to (see ``host`` and ``port`` of :py:meth:`zendriver.start`),
+        the tabs which are already open belong to someone else. there, the first tab opened by this
+        method is reused instead, and a new one is opened if there is none. to navigate one of the
+        other tabs, use its own :py:meth:`zendriver.Tab.get`.
+
         :param url: the url to navigate to
         :param new_tab: open new tab
         :param new_window:  open new window
@@ -467,6 +476,9 @@ class Browser:
         """
         if not self.connection:
             raise RuntimeError("Browser not yet started. use await browser.start()")
+
+        if self._attached and not self._get_reusable_tabs():
+            new_tab = True
 
         started = asyncio.get_running_loop().time()
         logger.debug(
@@ -526,6 +538,7 @@ class Browser:
                         url, new_window=new_window, enable_begin_frame_control=True
                     )
                 )
+                self._opened_target_ids.add(target_id)
                 logger.debug(
                     "created target %s for %s after %.3fs",
                     target_id,
@@ -550,6 +563,7 @@ class Browser:
                         enable_begin_frame_control=True,
                     )
                 )
+                self._opened_target_ids.add(target_id)
                 connection = await self._get_tab(target_id)
                 connection.browser = self
             else:
@@ -596,12 +610,19 @@ class Browser:
         await connection.close()
         raise _target_closed_error(connection.target_id)
 
+    def _get_reusable_tabs(self) -> List[tab.Tab]:
+        """the open tabs get() may navigate, which excludes those of someone else"""
+        if not self._attached:
+            return self.tabs
+        return [t for t in self.tabs if t.target_id in self._opened_target_ids]
+
     def _get_first_tab(self) -> tuple[tab.Tab, cdp.target.TargetID]:
-        if not self.tabs:
+        tabs = self._get_reusable_tabs()
+        if not tabs:
             raise RuntimeError(
                 "Browser has no open tab to navigate. Use new_tab=True to open one."
             )
-        connection = self.tabs[0]
+        connection = tabs[0]
         connection.browser = self
         if connection.target_id is None:
             raise RuntimeError("Tab has no target to wait for navigation on")
@@ -679,6 +700,7 @@ class Browser:
                 url, new_window=new_window, enable_begin_frame_control=True
             )
         )
+        self._opened_target_ids.add(target_id)
         logger.debug(
             "created target %s for %s after %.3fs",
             target_id,
@@ -818,6 +840,7 @@ class Browser:
         else:
             self.config.host = "127.0.0.1"
             self.config.port = util.free_port()
+        self._attached = connect_existing
 
         if not connect_existing:
             logger.debug(
@@ -1206,6 +1229,11 @@ class Browser:
         """
         stop the browser.
 
+        a browser zendriver only attached to (see ``host`` and ``port`` of
+        :py:meth:`zendriver.start`) is left running with all of its tabs, and only the
+        connection to it is closed. to close such a browser as well, send
+        ``cdp.browser.close()`` through ``browser.connection`` first.
+
         :param timeout: how long to wait for the browser process to exit after asking
             it to terminate, in seconds, before killing it
         """
@@ -1243,14 +1271,15 @@ class Browser:
                     logger.debug("could not detach from a target: %r", result)
 
         if self.connection and not self.connection.closed:
-            try:
-                await self.connection.send(
-                    cdp.browser.close(), timeout=STOP_COMMAND_TIMEOUT
-                )
-            except Exception:
-                logger.warning(
-                    "Could not send the close command when stopping the browser. Likely the browser is already gone. Closing the connection."
-                )
+            if not self._attached:
+                try:
+                    await self.connection.send(
+                        cdp.browser.close(), timeout=STOP_COMMAND_TIMEOUT
+                    )
+                except Exception:
+                    logger.warning(
+                        "Could not send the close command when stopping the browser. Likely the browser is already gone. Closing the connection."
+                    )
             await self.connection.aclose()
             logger.debug("closed the connection")
 

@@ -24,6 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A timeout or cancellation that arrives while `Element.mouse_click` flashes the element is no longer swallowed, so `asyncio.wait_for` and `task.cancel()` take effect
 - A command that times out or is cancelled while zendriver enables a CDP domain for an event handler no longer makes every later command on that connection enable the domain again and wait behind the pending one, for example while an `alert()` blocks the page
 - Before Python 3.12, a cancellation that arrives together with the response to a command sent with a `timeout` is no longer dropped
+- `Browser.stop()` no longer closes a browser that `start()` only attached to through `host` and `port`, together with everything else open in it. It now only disconnects. To close such a browser as well, send `cdp.browser.close()` through `browser.connection` first
+- `Browser.get()` no longer navigates a tab that was already open in a browser that `start()` only attached to. It reuses the tab opened by an earlier call, or opens a new one
 
 ### Added
 
