@@ -23,13 +23,15 @@ from typing import (
     TypeVar,
     Union,
     cast,
+    overload,
 )
 
 from .intercept import BaseFetchInterception
 from .. import cdp
 from . import element, util
+from ._types import JsonValue
 from .config import PathLike
-from .connection import Connection, ProtocolException
+from .connection import Connection, ProtocolException, _wait_for
 from .expect import DownloadExpectation, RequestExpectation, ResponseExpectation
 from ..cdp.fetch import RequestStage
 from ..cdp.network import ResourceType
@@ -41,6 +43,26 @@ if TYPE_CHECKING:
     from .element import Element
 
 logger = logging.getLogger(__name__)
+
+_DOM_INVALIDATION_EVENTS = (
+    cdp.dom.AttributeModified,
+    cdp.dom.AttributeRemoved,
+    cdp.dom.CharacterDataModified,
+    cdp.dom.ChildNodeCountUpdated,
+    cdp.dom.ChildNodeInserted,
+    cdp.dom.ChildNodeRemoved,
+    cdp.dom.DistributedNodesUpdated,
+    cdp.dom.DocumentUpdated,
+    cdp.dom.InlineStyleInvalidated,
+    cdp.dom.PseudoElementAdded,
+    cdp.dom.PseudoElementRemoved,
+    cdp.dom.SetChildNodes,
+    cdp.dom.ShadowRootPopped,
+    cdp.dom.ShadowRootPushed,
+)
+
+#: how long :meth:`Tab.close` waits for the target to be gone, in seconds
+CLOSE_TIMEOUT = 10
 
 MOUSE_BUTTON_FLAGS = {
     "none": 0,
@@ -56,35 +78,6 @@ T = TypeVar("T")
 
 # seconds a polling attempt started before the deadline gets to finish
 _POLL_GRACE = 0.5
-
-
-async def _wait_for(aw: Awaitable[T], timeout: float) -> T:
-    """
-    asyncio.wait_for, minus its lost cancellations before python 3.12: there,
-    a cancellation of the caller that arrives in the loop iteration in which
-    aw finishes is dropped, and wait_for returns aw's result (or raises its
-    exception) instead, so a cancelled polling loop keeps running.
-    see https://github.com/python/cpython/issues/86296
-
-    like wait_for, aw is cancelled, and gets to finish, when the timeout runs
-    out (raising asyncio.TimeoutError) or the caller is cancelled.
-    """
-    task = asyncio.ensure_future(aw)
-    # aw's outcome is dropped on timeout or cancellation; retrieve it so that
-    # asyncio does not log "exception was never retrieved"
-    task.add_done_callback(lambda t: t.cancelled() or t.exception())
-    try:
-        done, _ = await asyncio.wait({task}, timeout=timeout)
-    except asyncio.CancelledError:
-        task.cancel()
-        await asyncio.wait({task})
-        raise
-    if not done:
-        task.cancel()
-        await asyncio.wait({task})
-        if task.cancelled() or task.exception() is None:
-            raise asyncio.TimeoutError
-    return task.result()
 
 
 async def _poll_with_timeout(
@@ -209,6 +202,9 @@ class Tab(Connection):
     """
 
     browser: Browser | None
+    # document tree cache; class defaults so instances built without __init__ still work
+    _dom_doc: cdp.dom.Node | None = None
+    _dom_index: dict[int, cdp.dom.Node] | None = None
 
     def __init__(
         self,
@@ -220,9 +216,103 @@ class Tab(Connection):
         super().__init__(websocket_url, target, browser, **kwargs)
         self.browser = browser
         self._dom = None
+        self._dom_doc: cdp.dom.Node | None = None
+        self._dom_index: dict[int, cdp.dom.Node] | None = None
         self._window_id = None
         self._mouse_position: tuple[float, float] = (0.0, 0.0)
         self._mouse_buttons = 0
+        for event_type in _DOM_INVALIDATION_EVENTS:
+            self._internal_handlers[event_type].append(self._on_dom_event)
+
+    async def _get_dom_document(self, refresh: bool = False) -> cdp.dom.Node:
+        """
+        return the document tree for the current document.
+
+        DOM.getDocument(-1, True) serializes the complete node tree, which is the most
+        expensive part of a css query. the tree is therefore cached until the document is
+        replaced (navigation, reload, history traversal, DOM.disable), a DOM mutation
+        event arrives, or a node id is not found in it, in which case it is fetched again.
+        """
+        if refresh or self._dom_doc is None:
+            self._dom_doc = await self.send(cdp.dom.get_document(-1, True))
+            self._dom_index = util.build_node_index(self._dom_doc)
+        return self._dom_doc
+
+    async def _on_dom_event(self, _event: Any) -> None:
+        self._invalidate_dom_document()
+
+    def _invalidate_dom_document(self) -> None:
+        """drop the cached document tree and node index."""
+        self._dom_doc = None
+        self._dom_index = None
+
+    def _lookup_node(self, node_id: int) -> cdp.dom.Node | None:
+        """look up a node by id in the cached document tree."""
+        index = self._dom_index
+        if index is None:
+            return None
+        return index.get(node_id)
+
+    async def _resolve_node(
+        self, node_id: int, doc: Any, _node: Any
+    ) -> tuple[cdp.dom.Node | None, Any]:
+        """
+        find the node for a node id and the tree it belongs to.
+
+        a caller supplied tree is scanned as is. otherwise the cached tree is used, and if
+        the id is missing from it the document changed after the tree was fetched, so the
+        tree is fetched again once.
+
+        :param node_id: node id returned by a dom query
+        :param doc: the tree the query ran against
+        :param _node: caller supplied node, if any
+        :return: the node, if found, and the tree it belongs to
+        """
+        if _node:
+            return util.filter_recurse(doc, lambda n: n.node_id == node_id), doc
+        node = self._lookup_node(node_id)
+        if node is None and self._dom_doc is not None:
+            doc = await self._get_dom_document(refresh=True)
+            node = self._lookup_node(node_id)
+        return node, doc
+
+    async def _resolve_nodes(
+        self,
+        node_ids: list[Any],
+        doc: Any,
+        _node: Any,
+        content_doc_nodes: list[Any],
+    ) -> tuple[list[cdp.dom.Node | None], Any]:
+        """
+        collect the nodes for a list of node ids and the tree they belong to.
+
+        :param node_ids: node ids returned by a dom query
+        :param doc: the tree the query ran against
+        :param _node: caller supplied node, if any
+        :param content_doc_nodes: iframe content documents to search for a caller tree
+        :return: the nodes, and the tree they belong to
+        """
+        if _node:
+            # caller supplied tree: it is not necessarily the cached document, so scan it
+            nodes: list[cdp.dom.Node | None] = []
+            for nid in node_ids:
+                node = util.filter_recurse(doc, lambda n: n.node_id == nid)
+                if not node:
+                    for cd_node in content_doc_nodes:
+                        node = util.filter_recurse(cd_node, lambda n: n.node_id == nid)
+                        if node:
+                            break
+                nodes.append(node)
+            return nodes, doc
+
+        # node ids are unique within a document, so an index replaces the per-node tree
+        # scan. refresh the cached tree once if an id is unknown (dom mutated after the
+        # tree was fetched).
+        index = self._dom_index or util.build_node_index(doc)
+        if any(nid not in index for nid in node_ids):
+            doc = await self._get_dom_document(refresh=True)
+            index = self._dom_index or util.build_node_index(doc)
+        return [index.get(nid) for nid in node_ids], doc
 
     @property
     def inspector_url(self) -> str:
@@ -253,6 +343,7 @@ class Tab(Connection):
         # If not ignored, an exception is thrown, and masks other problems
         # (e.g., Could not find node with given id)
 
+        self._invalidate_dom_document()
         try:
             await self.send(cdp.dom.disable())
         except ProtocolException:
@@ -596,7 +687,8 @@ class Tab(Connection):
         if new_tab:
             return await self.browser.get(url, new_tab, new_window, timeout)
         else:
-            await asyncio.wait_for(self.send(cdp.page.navigate(url)), timeout)
+            await self.send(cdp.page.navigate(url), timeout=timeout)
+            self._invalidate_dom_document()
             await self.wait()
             return self
 
@@ -621,7 +713,7 @@ class Tab(Connection):
         content_doc_nodes = []
         if not _node:
             # Returns all document node ids here
-            doc = await self.send(cdp.dom.get_document(-1, True))
+            doc = await self._get_dom_document()
             if _include_frames:
                 # Collect all iframe content_document nodes
                 stack = [doc]
@@ -677,7 +769,8 @@ class Tab(Connection):
             else:
                 if e.message is not None and "could not find node" in e.message.lower():
                     # The document node is stale; refetch and retry once
-                    doc = await self.send(cdp.dom.get_document(-1, True))
+                    self._invalidate_dom_document()
+                    doc = await self._get_dom_document(refresh=True)
                     # Prevent double-retry by marking this node as 'last attempt'
                     setattr(doc, "__last", True)
                     return await self.query_selector_all(
@@ -688,15 +781,10 @@ class Tab(Connection):
                 raise
         if not node_ids:
             return []
-        items = []
+        nodes, doc = await self._resolve_nodes(node_ids, doc, _node, content_doc_nodes)
 
-        for nid in node_ids:
-            node = util.filter_recurse(doc, lambda n: n.node_id == nid)
-            if not node:
-                for cd_node in content_doc_nodes:
-                    node = util.filter_recurse(cd_node, lambda n: n.node_id == nid)
-                    if node:
-                        break
+        items = []
+        for node in nodes:
             # we pass along the retrieved document tree,
             # to improve performance
             if not node:
@@ -722,7 +810,7 @@ class Tab(Connection):
 
         doc: Any
         if not _node:
-            doc = await self.send(cdp.dom.get_document(-1, True))
+            doc = await self._get_dom_document()
         else:
             doc = _node
             if _node.node_name == "IFRAME":
@@ -751,7 +839,8 @@ class Tab(Connection):
                 and doc
             ):
                 # The document node is stale; refetch and retry once
-                doc = await self.send(cdp.dom.get_document(-1, True))
+                self._invalidate_dom_document()
+                doc = await self._get_dom_document(refresh=True)
                 # Prevent double-retry by marking this node as 'last attempt'
                 setattr(doc, "__last", True)
                 return await self.query_selector(selector, doc)
@@ -760,7 +849,7 @@ class Tab(Connection):
                 raise
         if not node_id:
             return None
-        node = util.filter_recurse(doc, lambda n: n.node_id == node_id)
+        node, doc = await self._resolve_node(node_id, doc, _node)
         if not node:
             return None
         return element.create(node, self, doc)
@@ -905,12 +994,14 @@ class Tab(Connection):
         history back
         """
         await self.send(cdp.runtime.evaluate("window.history.back()"))
+        self._invalidate_dom_document()
 
     async def forward(self) -> None:
         """
         history forward
         """
         await self.send(cdp.runtime.evaluate("window.history.forward()"))
+        self._invalidate_dom_document()
 
     async def reload(
         self,
@@ -931,10 +1022,11 @@ class Tab(Connection):
                 script_to_evaluate_on_load=script_to_evaluate_on_load,
             ),
         )
+        self._invalidate_dom_document()
 
     async def evaluate(
         self, expression: str, await_promise: bool = False, return_by_value: bool = True
-    ) -> Any:
+    ) -> JsonValue:
         ser: cdp.runtime.SerializationOptions | None = None
         if not return_by_value:
             ser = cdp.runtime.SerializationOptions(
@@ -957,15 +1049,38 @@ class Tab(Connection):
             raise ProtocolException(errors)
 
         if return_by_value:
-            return remote_object.value
+            return cast(JsonValue, remote_object.value)
         # deep_serialized_value is guaranteed to be present when
         # serialization_options.serialization="deep"
-        return cast(DeepSerializedValue, remote_object.deep_serialized_value).value
+        return cast(
+            JsonValue,
+            cast(DeepSerializedValue, remote_object.deep_serialized_value).value,
+        )
+
+    @overload
+    async def js_dumps(
+        self, obj_name: str, return_by_value: Literal[True] = ...
+    ) -> JsonValue: ...
+
+    @overload
+    async def js_dumps(
+        self, obj_name: str, return_by_value: Literal[False] | None
+    ) -> typing.Tuple[
+        cdp.runtime.RemoteObject, cdp.runtime.ExceptionDetails | None
+    ]: ...
+
+    @overload
+    async def js_dumps(
+        self, obj_name: str, return_by_value: Optional[bool] = ...
+    ) -> (
+        JsonValue
+        | typing.Tuple[cdp.runtime.RemoteObject, cdp.runtime.ExceptionDetails | None]
+    ): ...
 
     async def js_dumps(
         self, obj_name: str, return_by_value: Optional[bool] = True
     ) -> (
-        Any
+        JsonValue
         | typing.Tuple[cdp.runtime.RemoteObject, cdp.runtime.ExceptionDetails | None]
     ):
         """
@@ -1131,10 +1246,20 @@ class Tab(Connection):
         if exception_details:
             raise ProtocolException(exception_details)
         if return_by_value:
-            return remote_object.value
+            return cast(JsonValue, remote_object.value)
         else:
             # TODO Why not remote_object.deep_serialized_value.value?
             return remote_object, exception_details
+
+    async def _wait_until_target_closed(self, target_id: cdp.target.TargetID) -> None:
+        """Wait until the browser no longer lists the given target."""
+        if not self.browser or not self.browser.connection:
+            return
+        while True:
+            targets = await self.browser.connection.send(cdp.target.get_targets())
+            if all(target.target_id != target_id for target in targets):
+                return
+            await asyncio.sleep(0.05)
 
     async def close(self) -> None:
         """
@@ -1148,6 +1273,10 @@ class Tab(Connection):
         if not self.browser or not self.browser.connection:
             raise RuntimeError("Browser not yet started. use await browser.start()")
 
+        target_id = self.target.target_id if self.target else None
+        if target_id is None:
+            raise RuntimeError("Tab has no target to close")
+
         future = asyncio.get_running_loop().create_future()
         event_type = cdp.target.TargetDestroyed
 
@@ -1155,20 +1284,35 @@ class Tab(Connection):
             if future.done():
                 return
 
-            if self.target and event.target_id == self.target.target_id:
+            if event.target_id == target_id:
                 future.set_result(event)
 
-        self.browser.connection.add_handler(event_type, close_handler)
+        # Target.targetDestroyed is only sent while target autodiscovery is enabled,
+        # so without it the target list is polled instead of waiting for an event
+        # that never arrives
+        autodiscover = bool(
+            self.browser.config and self.browser.config.autodiscover_targets
+        )
+        if autodiscover:
+            self.browser.connection.add_handler(event_type, close_handler)
         try:
-            if self.target and self.target.target_id:
-                # sent through the browser session, since this tab's own session
-                # may be detached before chrome responds to the command
-                await self.browser.connection.send(
-                    cdp.target.close_target(target_id=self.target.target_id)
+            # sent through the browser session, since this tab's own session
+            # may be detached before chrome responds to the command
+            await self.browser.connection.send(
+                cdp.target.close_target(target_id=target_id)
+            )
+            if autodiscover:
+                await asyncio.wait_for(future, CLOSE_TIMEOUT)
+            else:
+                await asyncio.wait_for(
+                    self._wait_until_target_closed(target_id), CLOSE_TIMEOUT
                 )
-            await asyncio.wait_for(future, 10)
+                # Target.targetDestroyed is what normally drops the tab from the
+                # browser's target list, so refresh it here instead
+                await self.browser.update_targets()
         finally:
-            self.browser.connection.remove_handlers(event_type, close_handler)
+            if autodiscover:
+                self.browser.connection.remove_handlers(event_type, close_handler)
 
     async def get_window(self) -> Tuple[cdp.browser.WindowID, cdp.browser.Bounds]:
         """
@@ -2034,11 +2178,12 @@ class Tab(Connection):
         :rtype:
         """
         if not user_agent:
-            user_agent = await self.evaluate("navigator.userAgent")
-            if not user_agent:
+            existing_ua = await self.evaluate("navigator.userAgent")
+            if not isinstance(existing_ua, str) or not existing_ua:
                 raise ValueError(
                     "Could not read existing user agent from navigator object"
                 )
+            user_agent = existing_ua
 
         await self.send(
             cdp.network.set_user_agent_override(

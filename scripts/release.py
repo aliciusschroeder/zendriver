@@ -1,8 +1,6 @@
 #!/usr/bin/env -S uv run
 # /// script
-# dependencies = [
-#   "requests"
-# ]
+# dependencies = []
 # ///
 """
 Generate and publish a new release of the project.
@@ -16,12 +14,13 @@ This script will:
 - Run `uv sync` to update the lock file
 - Update CHANGELOG.md, creating a new section for the release and moving unreleased changes there
   (any text between the [Unreleased] header and the ### Fixed header is kept as a note for the release)
-- Commit and push changes to pyproject.toml, uv.lock, zendriver/_version.py, and CHANGELOG.md
-- Create and push a git tag for the new version
-- Create a new release on GitHub ($GITHUB_TOKEN environment variable must be set)
+- Commit changes to pyproject.toml, uv.lock, zendriver/_version.py, and CHANGELOG.md
+- Create a git tag for the new version, and push it together with the commit
+  (the push is atomic, so the tag is only pushed if main is pushed too)
+- Create a new release on GitHub (the GitHub CLI must be logged in)
 
 Usage:
-    uv run python release.py [--patch | --minor | --major] [--dry-run]
+    uv run python release.py [--patch | --minor | --major] [--dryrun] [--yes]
 """
 
 import argparse
@@ -31,9 +30,6 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-
-# installed via inline script metadata, but mypy doesn't know that
-import requests
 
 REPO_ROOT = Path(__file__).parent.parent
 
@@ -88,12 +84,29 @@ def ensure_on_main_branch() -> None:
         sys.exit(1)
 
 
-def ensure_github_token() -> str:
-    github_token = os.environ.get("CDPDRIVER_GITHUB_TOKEN")
-    if not github_token:
-        print("Error: $CDPDRIVER_GITHUB_TOKEN environment variable must be set")
+def ensure_up_to_date_with_remote() -> None:
+    subprocess.run(["git", "fetch", "origin", "main"], check=True)
+    local_commit = (
+        subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, check=True)
+        .stdout.decode()
+        .strip()
+    )
+    remote_commit = (
+        subprocess.run(
+            ["git", "rev-parse", "origin/main"], capture_output=True, check=True
+        )
+        .stdout.decode()
+        .strip()
+    )
+    if local_commit != remote_commit:
+        print("Error: Local main does not match origin/main, please pull or push first")
         sys.exit(1)
-    return github_token
+
+
+def ensure_github_auth() -> None:
+    if subprocess.run(["gh", "auth", "status"], capture_output=True).returncode != 0:
+        print("Error: GitHub CLI is not logged in, please run `gh auth login`")
+        sys.exit(1)
 
 
 def get_current_version() -> str:
@@ -177,7 +190,7 @@ def write_changelog(new_version: str, dryrun: bool) -> str:
 
     new_changelog_content = re.sub(
         CHANGELOG_MD_UNRELEASED_REGEX,
-        f"{CHANGELOG_MD_UNRELEASED_TEMPLATE}{new_version_section}\n\n##",
+        lambda _: f"{CHANGELOG_MD_UNRELEASED_TEMPLATE}{new_version_section}\n\n##",
         changelog_content,
     )
 
@@ -193,9 +206,9 @@ def show_diff() -> None:
     subprocess.run(["git", "diff", "--color"])
 
 
-def commit_and_push_changes(new_version: str, dryrun: bool) -> None:
+def commit_changes(new_version: str, dryrun: bool) -> None:
     if dryrun:
-        print("Would commit and push changes to the repository")
+        print("Would commit changes to the repository")
         return
 
     files_to_add = [
@@ -204,19 +217,29 @@ def commit_and_push_changes(new_version: str, dryrun: bool) -> None:
         "CHANGELOG.md",
         "zendriver/_version.py",
     ]
-    subprocess.run(["git", "add"] + files_to_add)
-    subprocess.run(["git", "commit", "-m", f"Bump version to {new_version}"])
+    subprocess.run(["git", "add"] + files_to_add, check=True)
+    subprocess.run(
+        ["git", "commit", "-m", f"Bump version to {new_version}"], check=True
+    )
     ensure_clean_working_directory("Error: Working directory is not clean after commit")
-    subprocess.run(["git", "push"])
 
 
-def create_and_push_tag(new_version: str, dryrun: bool) -> None:
+def create_tag(new_version: str, dryrun: bool) -> None:
     if dryrun:
-        print(f"Would create and push tag: v{new_version}")
+        print(f"Would create tag: v{new_version}")
         return
 
-    subprocess.run(["git", "tag", f"v{new_version}"])
-    subprocess.run(["git", "push", "--tags"])
+    subprocess.run(["git", "tag", f"v{new_version}"], check=True)
+
+
+def push_commit_and_tag(new_version: str, dryrun: bool) -> None:
+    if dryrun:
+        print(f"Would push main and tag v{new_version}")
+        return
+
+    subprocess.run(
+        ["git", "push", "--atomic", "origin", "main", f"v{new_version}"], check=True
+    )
 
 
 def create_github_release(new_version: str, body: str, dryrun: bool) -> None:
@@ -224,14 +247,23 @@ def create_github_release(new_version: str, body: str, dryrun: bool) -> None:
         print(f"Would create a new release on GitHub for tag {new_version}")
         return
 
-    github_token = ensure_github_token()
-
-    response = requests.post(
-        f"https://api.github.com/repos/{GITHUB_REPO_SLUG}/releases",
-        headers={"Authorization": f"token {github_token}"},
-        json={"tag_name": f"v{new_version}", "name": f"v{new_version}", "body": body},
+    subprocess.run(
+        [
+            "gh",
+            "release",
+            "create",
+            f"v{new_version}",
+            "--repo",
+            GITHUB_REPO_SLUG,
+            "--title",
+            f"v{new_version}",
+            "--notes-file",
+            "-",
+            "--verify-tag",
+        ],
+        input=body.encode(),
+        check=True,
     )
-    response.raise_for_status()
 
 
 def parse_args() -> argparse.Namespace:
@@ -258,6 +290,11 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Perform a dry run, making no changes to the repository",
     )
+    parser.add_argument(
+        "--yes",
+        action="store_true",
+        help="Release without asking for confirmation after showing the diff",
+    )
     return parser.parse_args()
 
 
@@ -274,7 +311,8 @@ def main() -> None:
     if not args.dryrun:
         ensure_clean_working_directory()
         ensure_on_main_branch()
-        ensure_github_token()
+        ensure_github_auth()
+    ensure_up_to_date_with_remote()
     if args.dryrun:
         print("Running in dry-run mode, no changes will be made to the repository")
 
@@ -291,13 +329,15 @@ def main() -> None:
     changelog = write_changelog(new_version, args.dryrun)
 
     show_diff()
-    continue_prompt = input("Continue with release? [Y/n]: ")
-    if continue_prompt.lower() not in ("y", "yes", ""):
-        print("Aborting!")
-        sys.exit(1)
+    if not args.yes:
+        continue_prompt = input("Continue with release? [Y/n]: ")
+        if continue_prompt.lower() not in ("y", "yes", ""):
+            print("Aborting!")
+            sys.exit(1)
 
-    commit_and_push_changes(new_version, args.dryrun)
-    create_and_push_tag(new_version, args.dryrun)
+    commit_changes(new_version, args.dryrun)
+    create_tag(new_version, args.dryrun)
+    push_commit_and_tag(new_version, args.dryrun)
     create_github_release(new_version, changelog, args.dryrun)
 
 

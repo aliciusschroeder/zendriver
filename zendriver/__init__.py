@@ -5,8 +5,9 @@ from zendriver.core._contradict import (
     ContraDict,  # noqa
     cdict,
 )
+from zendriver.core._types import JsonValue
 from zendriver.core.browser import Browser
-from zendriver.core.config import Config
+from zendriver.core.config import Config, Screen
 from zendriver.core.connection import Connection
 from zendriver.core.element import Element
 from zendriver.core.tab import Tab
@@ -20,11 +21,13 @@ __all__ = [
     "Tab",
     "cdp",
     "Config",
+    "Screen",
     "start",
     "util",
     "Element",
     "ContraDict",
     "cdict",
+    "JsonValue",
     "Connection",
     "KeyEvents",
     "SpecialKeys",

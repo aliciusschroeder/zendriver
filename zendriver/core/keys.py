@@ -5,6 +5,10 @@ import emoji
 import grapheme
 
 
+def _get_utf16_length(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
 class KeyModifiers(IntEnum):
     """Enumeration of keyboard modifiers used in key events.
     For multiple modifiers, use bitwise OR to combine them.
@@ -127,6 +131,8 @@ class KeyEvents:
         SpecialKeys.ENTER: "\r",
         SpecialKeys.TAB: "\t",
     }
+
+    CHAR_TEXT_MAX_UTF16_LENGTH = 3
 
     class Payload(TypedDict):
         type_: str
@@ -284,6 +290,22 @@ class KeyEvents:
             native_virtual_key_code=self.keyCode,
         )
 
+    @staticmethod
+    def _split_char_text(text: str) -> List[str]:
+        """Split text into parts Chrome accepts in a single char event, without splitting code points."""
+        parts: List[str] = []
+        part = ""
+        for code_point in text:
+            if (
+                _get_utf16_length(part + code_point)
+                > KeyEvents.CHAR_TEXT_MAX_UTF16_LENGTH
+            ):
+                parts.append(part)
+                part = ""
+            part += code_point
+        parts.append(part)
+        return parts
+
     def to_cdp_events(
         self,
         key_press_event: KeyPressEvent,
@@ -323,7 +345,11 @@ class KeyEvents:
                     raise ValueError(
                         f"Key '{self.key}' is not supported for CHAR event type. Only str characters are allowed"
                     )
-                return [self._to_basic_event(key_press_event)]
+                event = self._to_basic_event(key_press_event)
+                return [
+                    {**event, "text": text_part}
+                    for text_part in self._split_char_text(event["text"] or "")
+                ]
 
             case KeyPressEvent.DOWN_AND_UP:
                 cur_modifier = (
@@ -344,7 +370,7 @@ class KeyEvents:
 
         if KeyEvents.is_english_alphabet(key):
             return f"Key{key.upper()}", ord(key.upper())
-        elif key.isdigit() or key in KeyEvents.NUM_SHIFT:
+        elif (key.isascii() and key.isdigit()) or key in KeyEvents.NUM_SHIFT:
             digit = (
                 str(KeyEvents.NUM_SHIFT.index(key))
                 if key in KeyEvents.NUM_SHIFT
@@ -356,7 +382,7 @@ class KeyEvents:
         elif key == "\t":
             return SpecialKeys.TAB.value
         elif key == " ":
-            return SpecialKeys.SPACE.value
+            return self._handle_special_key_lookup(SpecialKeys.SPACE)
         elif key in KeyEvents.SPECIAL_CHAR_MAP:
             return KeyEvents.SPECIAL_CHAR_MAP[key]
         elif key in KeyEvents.SPECIAL_CHAR_SHIFT_MAP.keys():
@@ -368,7 +394,10 @@ class KeyEvents:
         """Handle special key lookup logic."""
         if key in KeyEvents.MODIFIER_KEYS:
             return f"{key.value[0]}Left", key.value[1]
-        return key.value
+        code, key_code = key.value
+        if key == SpecialKeys.SPACE:
+            code = "Space"
+        return code, key_code
 
     def _decompose_modifiers(
         self, modifiers: Union[KeyModifiers, int]
@@ -523,7 +552,7 @@ class KeyEvents:
 
             # Handle special characters
             key_events: KeyEvents
-            if grapheme_char in ["\n", "\r"]:
+            if grapheme_char in ["\n", "\r", "\r\n"]:
                 key_events = cls(SpecialKeys.ENTER)
             elif grapheme_char == "\t":
                 key_events = cls(SpecialKeys.TAB)
