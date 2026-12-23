@@ -1,5 +1,7 @@
 import asyncio
 
+import pytest
+
 import zendriver as zd
 
 
@@ -107,6 +109,22 @@ async def test_select_all_with_include_frames_searches_nested_cross_site_frames(
     paragraphs = await tab.select_all("p", include_frames=True)
 
     assert sorted(str(p.get("id")) for p in paragraphs) == ["child", "grandchild"]
+
+
+async def test_is_visible_considers_cross_site_iframe(
+    browser: zd.Browser, cross_site_iframe_url: str
+) -> None:
+    tab = await browser.get(cross_site_iframe_url)
+    grandchild = await tab.select("#grandchild", include_frames=True, visible=True)
+    assert await grandchild.is_visible()
+
+    await tab.evaluate(
+        "document.getElementById('child-frame').style.visibility = 'hidden'"
+    )
+
+    assert not await grandchild.is_visible()
+    with pytest.raises(asyncio.TimeoutError):
+        await tab.select("#child", timeout=0.5, include_frames=True, visible=True)
 
 
 async def test_find_with_include_frames_searches_cross_site_frames(

@@ -176,9 +176,11 @@ class Config:
         :param emulate_focus: when set to True, every tab behaves as if it was focused and in front,
                so that several tabs can work in parallel. Without it, Chrome runs the timers of
                background tabs at most once per second and stops their animation frames.
+               This covers the tabs zendriver opens or sends a command to, and those a page opens itself.
                Pages then never see their tab as hidden or unfocused, so pages of the same site which
                are open at once could notice that all of them have the focus. To avoid that, open pages
-               in windows of their own instead, with ``browser.get(url, new_window=True)``
+               in windows of their own instead, with ``browser.get(url, new_window=True)``, and do not let
+               them cover each other completely
 
         :param kwargs:
         """

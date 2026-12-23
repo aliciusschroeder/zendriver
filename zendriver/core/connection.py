@@ -1041,10 +1041,12 @@ class Connection(metaclass=CantTouchThis):
             return
         if self.target is None or self.target.type_ != "page":
             return
-        await self._send_oneshot(
-            cdp.emulation.set_focus_emulation_enabled(enabled=True)
-        )
         setattr(self, "_prep_focus_done", True)
+        # a page which is blocked by a dialog does not answer, and waiting for it would hold
+        # back the command that closes the dialog
+        await self._send_without_response(
+            cdp.emulation.set_focus_emulation_enabled(enabled=True), self.session_id
+        )
 
     def _next_message_id(self) -> int:
         """

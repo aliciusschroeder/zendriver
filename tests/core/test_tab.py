@@ -1281,6 +1281,65 @@ async def test_select_visible_searches_frames(browser: zd.Browser) -> None:
     assert item.text == "visible"
 
 
+async def test_is_visible_considers_iframes(browser: zd.Browser) -> None:
+    tab = await browser.get(
+        html_url(
+            """<iframe style="visibility: hidden" srcdoc="<p>hidden</p>"></iframe>
+            <iframe style="visibility: hidden" sandbox srcdoc="<p>other origin</p>"></iframe>
+            <iframe style="visibility: hidden" srcdoc="<iframe srcdoc='<p>nested</p>'></iframe>"></iframe>
+            <iframe srcdoc="<p>visible</p>"></iframe>"""
+        )
+    )
+    await tab.wait_for_ready_state("complete")
+
+    items = await tab.select_all("p", include_frames=True)
+    assert len(items) >= 3
+    visible = await tab.select_all("p", include_frames=True, visible=True)
+
+    assert [item.text for item in visible] == ["visible"]
+    assert [item.text for item in items if await item.is_visible()] == ["visible"]
+
+
+async def test_select_visible_of_many_elements(browser: zd.Browser) -> None:
+    tab = await browser.get(html_url("<ul></ul>"))
+    await tab.wait_for_ready_state("complete")
+    await tab.evaluate(
+        "document.querySelector('ul').innerHTML = '<li hidden>x</li><li>x</li>'.repeat(2000)"
+    )
+
+    assert len(await tab.select_all("li", timeout=5, visible=True)) == 2000
+
+
+async def test_wait_for_function_does_not_call_function_of_page(
+    browser: zd.Browser,
+) -> None:
+    tab = browser.main_tab
+    assert tab is not None
+    await tab.evaluate(
+        "window.calls = 0; window.library = function () { window.calls++ }; 1"
+    )
+
+    await tab.wait_for_function("window.library", timeout=1)
+    assert await tab.evaluate("window.calls") == 0
+
+    with pytest.raises(asyncio.TimeoutError):
+        await tab.wait_for_function("window.library", timeout=0, args=[])
+    assert await tab.evaluate("window.calls") == 1
+
+
+async def test_reading_page_state_is_no_user_gesture(browser: zd.Browser) -> None:
+    tab = await browser.get(html_url("<p>page</p>"))
+
+    await tab.wait_for_ready_state("complete")
+    await tab.is_scrolled_to_bottom()
+    await tab.set_user_agent(accept_language="en")
+    assert await (await tab.select("p")).get_position(abs=True)
+
+    assert not await tab.evaluate(
+        "navigator.userActivation.hasBeenActive", user_gesture=False
+    )
+
+
 async def test_evaluate_user_gesture(browser: zd.Browser) -> None:
     activated = "navigator.userActivation.hasBeenActive"
     tab = await browser.get(html_url("<p>page</p>"))
@@ -1319,7 +1378,7 @@ async def test_page_does_not_notice_waiting_and_visibility_checks(
     with pytest.raises(asyncio.TimeoutError):
         await tab.select("#hidden", timeout=0.5, visible=True)
     assert await (await tab.select("#shown", visible=True)).is_visible()
-    await tab.wait_for_function("n => activations.length > n", args=[20])
+    await tab.wait_for_function("n => activations.length > n", args=[6])
 
     # evaluate() counts as a user gesture itself, so this reads what was recorded before
     activated, calls = "activations.some(Boolean)", "calls"

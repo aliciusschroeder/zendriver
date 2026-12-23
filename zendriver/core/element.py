@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import datetime
 import json
@@ -568,39 +569,13 @@ class Element:
         """
         whether the element takes up space on the page and is not hidden by css, such as with
         ``display: none`` or ``visibility: hidden``. an element which is transparent, covered by
-        another one or scrolled out of view still counts as visible.
+        another one or scrolled out of view still counts as visible. an element in an iframe is only
+        visible when the iframe is.
         """
-        # in an isolated world, the functions used here are not the ones of the page, which may
-        # have replaced them to observe calls. it is not a user gesture either, see
-        # Tab.wait_for_function
-        frame_tree = await self._tab.send(cdp.page.get_frame_tree())
-        context_id = await self._tab.send(
-            cdp.page.create_isolated_world(frame_tree.frame.id_)
-        )
-        remote_object = await self._tab.send(
-            cdp.dom.resolve_node(
-                backend_node_id=self.backend_node_id, execution_context_id=context_id
-            )
-        )
-        result, exception_details = await self._tab.send(
-            cdp.runtime.call_function_on(
-                """
-                function () {
-                    if (!this.checkVisibility()) return false;
-                    if (getComputedStyle(this).visibility !== "visible") return false;
-                    const rect = this.getBoundingClientRect();
-                    return rect.width > 0 && rect.height > 0;
-                }
-                """,
-                object_id=remote_object.object_id,
-                return_by_value=True,
-            )
-        )
-        if exception_details:
-            from .connection import ProtocolException
-
-            raise ProtocolException(exception_details)
-        return bool(result.value)
+        [visible] = await find_visible(self._tab, [self.backend_node_id])
+        if isinstance(visible, BaseException):
+            raise visible
+        return visible
 
     async def get_position(self, abs: bool = False) -> Position | None:
         if not self._remote_object or not self.parent or not self.object_id:
@@ -615,8 +590,8 @@ class Element:
                 raise Exception("could not find position for %s " % self)
             pos = Position(quads[0])
             if abs:
-                scroll_y = await self.tab.evaluate("window.scrollY")
-                scroll_x = await self.tab.evaluate("window.scrollX")
+                scroll_y = await self.tab.evaluate("window.scrollY", user_gesture=False)
+                scroll_x = await self.tab.evaluate("window.scrollX", user_gesture=False)
                 if not isinstance(scroll_x, (int, float)) or not isinstance(
                     scroll_y, (int, float)
                 ):
@@ -1291,6 +1266,114 @@ class Position(cdp.dom.Quad):
 
     def __repr__(self) -> str:
         return f"<Position(x={self.left}, y={self.top}, width={self.width}, height={self.height})>"
+
+
+_FIND_VISIBLE = """
+function (...nodes) {
+    const seen = new Map()
+    const check = (node) => {
+        if (!node.checkVisibility || !node.checkVisibility()) return false
+        const view = node.ownerDocument.defaultView
+        if (!view || view.getComputedStyle(node).visibility !== "visible") return false
+        const rect = node.getBoundingClientRect()
+        if (rect.width <= 0 || rect.height <= 0) return false
+        // the iframe this document is in. null for the main frame of the target
+        const frame = view.frameElement
+        if (!frame) return true
+        if (!seen.has(frame)) seen.set(frame, check(frame))
+        return seen.get(frame)
+    }
+    return nodes.map(check)
+}
+"""
+
+
+async def find_visible(
+    tab: Tab, backend_node_ids: typing.Sequence[cdp.dom.BackendNodeId]
+) -> list[bool | BaseException]:
+    """
+    checks many nodes of one tab at once, see :py:meth:`Element.is_visible`.
+
+    :return: for each node whether it is visible, or the error if it does not exist anymore
+    """
+    from .connection import ProtocolException
+
+    # in an isolated world, the functions used here are not the ones of the page, which may
+    # have replaced them to observe calls. it is not a user gesture either, see
+    # Tab.wait_for_function. universal access is needed to get from a cross-origin iframe
+    # to the element it is in
+    frame_tree = await tab.send(cdp.page.get_frame_tree())
+    context_id = await tab.send(
+        cdp.page.create_isolated_world(frame_tree.frame.id_, grant_univeral_access=True)
+    )
+    object_group = f"zendriver-{secrets.token_hex(8)}"
+    try:
+        nodes = await asyncio.gather(
+            *(
+                tab.send(
+                    cdp.dom.resolve_node(
+                        backend_node_id=backend_node_id,
+                        object_group=object_group,
+                        execution_context_id=context_id,
+                    )
+                )
+                for backend_node_id in backend_node_ids
+            ),
+            return_exceptions=True,
+        )
+        remote_object, exception_details = await tab.send(
+            cdp.runtime.call_function_on(
+                _FIND_VISIBLE,
+                execution_context_id=context_id,
+                arguments=[
+                    cdp.runtime.CallArgument(object_id=node.object_id)
+                    for node in nodes
+                    if not isinstance(node, BaseException)
+                ],
+                return_by_value=True,
+            )
+        )
+    finally:
+        try:
+            await tab.send(cdp.runtime.release_object_group(object_group))
+        except ProtocolException:
+            logger.debug("could not release the checked nodes", exc_info=True)
+    if exception_details:
+        raise ProtocolException(exception_details)
+
+    checked = iter(typing.cast("list[bool]", remote_object.value))
+    result = [
+        node if isinstance(node, BaseException) else next(checked) for node in nodes
+    ]
+    if any(visible is True for visible in result) and not await _is_frame_visible(tab):
+        result = [False if visible is True else visible for visible in result]
+    return result
+
+
+async def _is_frame_visible(tab: Tab) -> bool:
+    """whether the iframe an out-of-process frame is in is visible. always True for a page"""
+    from .connection import ProtocolException
+    from .tab import Tab
+
+    if tab.type_ != "iframe" or tab.target_id is None or tab.browser is None:
+        return True
+    for parent in list(tab.browser.targets):
+        if (
+            parent is tab
+            or not isinstance(parent, Tab)
+            or parent.type_ not in ("page", "iframe")
+        ):
+            continue
+        try:
+            backend_node_id, _ = await parent.send(
+                cdp.dom.get_frame_owner(cdp.page.FrameId(tab.target_id))
+            )
+        except ProtocolException:
+            # not a frame of this target
+            continue
+        [visible] = await find_visible(parent, [backend_node_id])
+        return visible is True
+    return True
 
 
 async def resolve_node(tab: Tab, node_id: cdp.dom.NodeId) -> cdp.dom.Node:

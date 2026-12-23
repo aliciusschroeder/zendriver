@@ -39,6 +39,9 @@ NAVIGATION_TIMEOUT = 10
 # seconds stop() waits for each of its steps which a hung browser can block
 STOP_COMMAND_TIMEOUT: float = 5
 
+# seconds to wait for a new tab when emulating its focus
+FOCUS_TIMEOUT: float = 1
+
 
 def _is_navigation_committed(current_url: str, requested_url: str) -> bool:
     return bool(current_url) and (
@@ -294,6 +297,7 @@ class Browser:
         self._is_updating = asyncio.Event()
         self.connection = None
         self._proxy_forwarders: List[ProxyForwarder] = []
+        self._focus_tasks: set[asyncio.Task[None]] = set()
         self._headless_user_agent: (
             tuple[str, cdp.emulation.UserAgentMetadata] | None
         ) = None
@@ -401,6 +405,7 @@ class Browser:
 
             elif isinstance(event, cdp.target.TargetCreated):
                 target_info = event.target_info
+                self._emulate_focus_of_popup(target_info)
                 if any(t.target_id == target_info.target_id for t in self.targets):
                     return
                 new_target = self._create_tab(target_info)
@@ -460,7 +465,7 @@ class Browser:
         :param new_tab: open new tab
         :param new_window:  open new window. chrome slows down the timers of pages in background tabs and
             stops their animations. a page in a window of its own keeps running, unless the window is
-            minimized or, on windows and macos, completely covered by others. see also ``emulate_focus``
+            minimized or completely covered by others. see also ``emulate_focus``
             of :py:class:`zendriver.Config`
         :param timeout: seconds to wait for the navigation to commit
         :return: Page
@@ -603,10 +608,38 @@ class Browser:
     async def _emulate_focus(self, connection: tab.Tab) -> None:
         """
         the settings of a tab are applied when a command is first sent to it, which
-        for a tab that was only opened may be long after it went to the background
+        for a tab that was only opened may be long after it went to the background.
+        a tab which does not answer or is closed already is left alone
         """
-        if self.config.emulate_focus:
-            await connection.update_target()
+        if not self.config.emulate_focus:
+            return
+        try:
+            await connection.send(
+                cdp.target.get_target_info(connection.target_id),
+                _is_update=True,
+                timeout=FOCUS_TIMEOUT,
+            )
+        except (asyncio.TimeoutError, ProtocolException):
+            logger.debug("could not emulate focus of %s", connection, exc_info=True)
+
+    def _emulate_focus_of_popup(self, target_info: cdp.target.TargetInfo) -> None:
+        """a tab opened by a page is not returned by get(), so nothing may be sent to it for long"""
+        if (
+            not self.config.emulate_focus
+            or target_info.type_ != "page"
+            or target_info.opener_id is None
+        ):
+            return
+
+        async def emulate_focus() -> None:
+            try:
+                await self._emulate_focus(await self._get_tab(target_info.target_id))
+            except Exception:
+                logger.debug("could not emulate focus of a popup", exc_info=True)
+
+        task = asyncio.create_task(emulate_focus())
+        self._focus_tasks.add(task)
+        task.add_done_callback(self._focus_tasks.discard)
 
     def _get_first_tab(self) -> tuple[tab.Tab, cdp.target.TargetID]:
         if not self.tabs:
@@ -1223,10 +1256,13 @@ class Browser:
 
         :param timeout: how long to wait for the browser process to exit after asking
             it to terminate, in seconds, before killing it
-        :param keep_browser_open: only disconnect, and leave the browser running with all
-            of its tabs. for a browser which zendriver did not launch itself, but connected
-            to with ``host`` and ``port``. a browser which zendriver did launch keeps its
-            temporary profile too, which is not removed anymore
+        :param keep_browser_open: only disconnect, and leave the browser running with its
+            tabs. for a browser which zendriver did not launch itself, but connected to with
+            ``host`` and ``port``. a browser which zendriver did launch keeps its temporary
+            profile too, which is not removed anymore. tabs opened by :py:meth:`create_context`
+            are still closed, unless it was called with ``dispose_on_detach=False``, and lose
+            their network access if their proxy needs credentials, since zendriver itself
+            forwards to such a proxy
         """
         await self._stop(timeout, keep_browser_open)
         # only once stopped, so that a stop() which failed or was cancelled
@@ -1239,6 +1275,10 @@ class Browser:
     ) -> None:
         if not self.connection and not self._process:
             return
+
+        # they would open the connection again
+        for task in list(self._focus_tasks):
+            task.cancel()
 
         async def detach_from_targets() -> list[BaseException | None]:
             # wait_for() is given this coroutine rather than the gather, so that
@@ -1318,6 +1358,10 @@ class Browser:
         # only once the browser is gone, and bounded, because on python >= 3.12.1
         # closing a forwarder waits until the browser's connections to it are
         # closed, which a browser which stopped reading from them holds open
+        if keep_browser_open and self._proxy_forwarders:
+            logger.warning(
+                "the browser is kept open, but its contexts with an authenticated proxy lose their network access"
+            )
         for forwarder in self._proxy_forwarders:
             try:
                 await asyncio.wait_for(forwarder.close(), STOP_COMMAND_TIMEOUT)

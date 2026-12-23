@@ -81,6 +81,12 @@ T = TypeVar("T")
 # seconds a polling attempt started before the deadline gets to finish
 _POLL_GRACE = 0.5
 
+# an expression which is a function written out, such as "async (a, b) => ..." or "function () {...}"
+_FUNCTION_LITERAL = re.compile(
+    r"\s*(?:async\b\s*)?"
+    r"(?:function\b|(?:[A-Za-z_$][\w$]*|\((?:[^()]|\([^()]*\))*\))\s*=>)"
+)
+
 # what chrome answers when the page navigates while it evaluates an expression
 _NAVIGATION_ERRORS = (
     "Inspected target navigated or closed",
@@ -121,13 +127,24 @@ def _js_call(function: str, args: Sequence[JsonValue]) -> str:
     return f"{_js_operand(function)}({', '.join(map(json.dumps, args))})"
 
 
-async def _is_visible(item: Element) -> bool:
-    try:
-        return await item.is_visible()
-    except ProtocolException:
-        # the page removed the element in the meantime
-        logger.debug("could not check visibility of %s", item, exc_info=True)
-        return False
+async def _filter_visible(items: List[Element]) -> List[Element]:
+    visible: set[int] = set()
+    by_tab: dict[int, List[Element]] = {}
+    for item in items:
+        by_tab.setdefault(id(item.tab), []).append(item)
+    for tab_items in by_tab.values():
+        try:
+            results = await element.find_visible(
+                tab_items[0].tab, [item.backend_node_id for item in tab_items]
+            )
+        except ProtocolException:
+            # the page navigated, or removed the frame, in the meantime
+            logger.debug("could not check visibility", exc_info=True)
+            continue
+        visible.update(
+            id(item) for item, result in zip(tab_items, results) if result is True
+        )
+    return [item for item in items if id(item) in visible]
 
 
 class Tab(Connection):
@@ -533,9 +550,10 @@ class Tab(Connection):
                         items = await self._query_selector_all_with_frames(selector)
                     else:
                         items = await self.query_selector_all(selector)
-                    for item in items:
-                        if not visible or await _is_visible(item):
-                            return item
+                    if visible:
+                        items = await _filter_visible(items)
+                    if items:
+                        return items[0]
                 else:
                     first_item = await self.query_selector(selector)
                     if first_item:
@@ -620,7 +638,7 @@ class Tab(Connection):
                     items = await self.query_selector_all(selector)
 
                 if visible:
-                    items = [item for item in items if await _is_visible(item)]
+                    items = await _filter_visible(items)
                 if items:
                     return items
 
@@ -1606,7 +1624,8 @@ class Tab(Connection):
         return bool(
             await self.evaluate(
                 "Math.ceil(window.scrollY + window.innerHeight)"
-                " >= document.documentElement.scrollHeight"
+                " >= document.documentElement.scrollHeight",
+                user_gesture=False,
             )
         )
 
@@ -1671,7 +1690,7 @@ class Tab(Connection):
         expression: str,
         timeout: Union[int, float] = 10,
         *,
-        args: Sequence[JsonValue] = (),
+        args: Sequence[JsonValue] | None = None,
         interval: float = 0.1,
     ) -> JsonValue:
         """
@@ -1683,7 +1702,9 @@ class Tab(Connection):
             await tab.wait_for_function("window.results?.length")
             await tab.wait_for_function("n => document.querySelectorAll('li').length >= n", args=[5])
 
-        :param expression: a javascript expression, or a function to call. a returned promise is awaited.
+        :param expression: a javascript expression, or a function to call. a function of the page, such as
+            ``window.jQuery``, is only called when ``args`` are given, and otherwise waited for.
+            a returned promise is awaited.
             the value has to be serializable as JSON, so check for an element with ``!!document.querySelector(...)``
         :param timeout: raise timeout exception when after this many seconds the value is still falsy
         :param args: arguments to call the function with. they are passed as JSON
@@ -1694,13 +1715,15 @@ class Tab(Connection):
         loop = asyncio.get_running_loop()
         start_time = loop.time()
         message = f"Timeout ({timeout}s) waiting for function: '{expression}'"
+        # calling a function of the page which is only waited for would have side effects
+        call = args is not None or _FUNCTION_LITERAL.match(expression) is not None
         # the expression is an argument, so that it can not see the names used here
         script = (
-            "(async (value, ...args) => {"
-            " if (typeof value === 'function') value = value(...args);"
+            "(async (value, call, ...args) => {"
+            " if (call && typeof value === 'function') value = value(...args);"
             " value = await value;"
             " return value ? [value] : null;"
-            f" }})({', '.join([_js_operand(expression), *map(json.dumps, args)])})"
+            f" }})({', '.join([_js_operand(expression), *map(json.dumps, [call, *(args or ())])])})"
         )
 
         async def _poll() -> JsonValue:
@@ -1751,7 +1774,9 @@ class Tab(Connection):
 
         async def _poll() -> bool:
             while True:
-                ready_state = await self.evaluate("document.readyState")
+                ready_state = await self.evaluate(
+                    "document.readyState", user_gesture=False
+                )
                 if ready_state in reached:
                     return True
                 await asyncio.sleep(0.1)
@@ -2347,7 +2372,7 @@ class Tab(Connection):
         :rtype:
         """
         if not user_agent:
-            existing_ua = await self.evaluate("navigator.userAgent")
+            existing_ua = await self.evaluate("navigator.userAgent", user_gesture=False)
             if not isinstance(existing_ua, str) or not existing_ua:
                 raise ValueError(
                     "Could not read existing user agent from navigator object"

@@ -28,7 +28,7 @@ from websockets.asyncio.server import ServerConnection, serve
 from websockets.exceptions import ConnectionClosed
 
 import zendriver as zd
-from tests.conftest import CreateBrowser
+from tests.conftest import BrowserMode, CreateBrowser, TestConfig
 from tests.sample_data import sample_file
 from zendriver import cdp
 from zendriver.core import util
@@ -1483,6 +1483,30 @@ async def test_stop_can_keep_launched_browser_open(browser: zd.Browser) -> None:
     assert not os.path.exists(browser.config.user_data_dir)
 
 
+async def test_stop_keeps_context_only_without_dispose_on_detach(
+    browser: zd.Browser, caplog: pytest.LogCaptureFixture
+) -> None:
+    remote = await zd.start(host="127.0.0.1", port=browser.config.port)
+    disposed = await remote.create_context("about:blank")
+    kept = await remote.create_context(
+        "about:blank",
+        dispose_on_detach=False,
+        proxy_server="http://user:password@127.0.0.1:1",
+    )
+    ids = disposed.target_id, kept.target_id
+
+    await remote.stop(keep_browser_open=True)
+
+    assert "authenticated proxy" in caplog.text
+    for _ in range(50):
+        target_ids = {target.target_id for target in await browser._get_targets()}
+        if ids[0] not in target_ids:
+            break
+        await asyncio.sleep(0.1)
+    assert ids[0] not in target_ids
+    assert ids[1] in target_ids
+
+
 async def test_get_navigates_first_tab_of_attached_browser(browser: zd.Browser) -> None:
     remote = await zd.start(host="127.0.0.1", port=browser.config.port)
 
@@ -1513,6 +1537,47 @@ async def test_emulate_focus_keeps_background_tabs_running(
             assert await tab.evaluate(
                 "[document.visibilityState, document.hasFocus()]"
             ) == ["visible", True]
+
+
+async def test_emulate_focus_covers_popups(
+    create_browser: type[CreateBrowser], headless: bool
+) -> None:
+    browser_context = create_browser(headless=headless)
+    browser_context.config.emulate_focus = True
+    async with browser_context as browser:
+        tab = await browser.get("about:blank")
+        await tab.evaluate(
+            """
+            const popup = window.open("about:blank")
+            popup.document.write(
+                "<script>let ticks = 0; setInterval(() => ticks++, 50);"
+                + "window.read = () => [ticks > 20, document.visibilityState]<\\/script>"
+            )
+            window.read = () => popup.read()
+            1"""
+        )
+        await browser.get("about:blank", new_tab=True)
+        await asyncio.sleep(2)
+
+        # read through the opener, so that no command is sent to the popup
+        assert await tab.evaluate("read()") == [True, "visible"]
+
+
+@pytest.mark.parametrize("emulate_focus", [True, False])
+async def test_get_returns_when_page_opens_dialog(
+    create_browser: type[CreateBrowser], emulate_focus: bool
+) -> None:
+    if TestConfig.BROWSER_MODE == BrowserMode.HEADLESS:
+        pytest.skip("a headless tab with an open dialog can not be prepared")
+    browser_context = create_browser(headless=False)
+    browser_context.config.emulate_focus = emulate_focus
+    async with browser_context as browser:
+        tab = await asyncio.wait_for(
+            browser.get("data:text/html,<script>alert(1)</script>", new_tab=True), 5
+        )
+        # answered by the browser rather than the page, so it must not wait for the page
+        with contextlib.suppress(ProtocolException):
+            await tab.send(cdp.page.handle_java_script_dialog(True), timeout=3)
 
 
 async def test_add_extension_loads_extension(
