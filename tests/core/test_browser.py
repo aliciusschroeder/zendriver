@@ -1433,78 +1433,65 @@ async def test_start_connects_to_existing_browser_by_host_name(
     await remote.stop()
 
 
-async def test_stop_leaves_attached_browser_running(browser: zd.Browser) -> None:
-    tab = browser.main_tab
-    assert tab is not None
+async def _wait_for_exit(process: subprocess.Popen[bytes], seconds: float) -> bool:
+    for _ in range(round(seconds / 0.1)):
+        if process.poll() is not None:
+            return True
+        await asyncio.sleep(0.1)
+    return False
+
+
+async def test_stop_closes_attached_browser_by_default(browser: zd.Browser) -> None:
     process = browser._process
     assert process is not None
     remote = await zd.start(host="127.0.0.1", port=browser.config.port)
 
     await remote.stop()
 
+    assert await _wait_for_exit(process, 10)
+
+
+async def test_stop_can_keep_attached_browser_open(browser: zd.Browser) -> None:
+    tab = browser.main_tab
+    assert tab is not None
+    process = browser._process
+    assert process is not None
+    remote = await zd.start(host="127.0.0.1", port=browser.config.port)
+
+    await remote.stop(keep_browser_open=True)
+
     assert remote.connection is not None and remote.connection.closed
     assert remote not in util.get_registered_instances()
     # a browser which was told to close takes a moment to exit
-    for _ in range(10):
-        assert process.poll() is None, "the attached browser was closed"
-        await asyncio.sleep(0.1)
+    assert not await _wait_for_exit(process, 1), "the attached browser was closed"
     assert await tab.evaluate("1 + 1") == 2
 
 
-@pytest.mark.parametrize("autodiscover_targets", [True, False])
-async def test_get_does_not_navigate_existing_tabs_of_attached_browser(
-    browser: zd.Browser, autodiscover_targets: bool
-) -> None:
-    existing_tab = await browser.get(sample_file("groceries.html"))
-    config = zd.Config(host="127.0.0.1", port=browser.config.port)
-    config.autodiscover_targets = autodiscover_targets
-    remote = await zd.start(config)
+async def test_stop_can_keep_launched_browser_open(browser: zd.Browser) -> None:
+    process = browser._process
+    assert process is not None
 
-    tab = await remote.get(sample_file("profile.html"))
-    # the tab opened for the first call is reused, as in a launched browser
-    same_tab = await remote.get(sample_file("simple_editor.html"))
+    await browser.stop(keep_browser_open=True)
 
-    assert same_tab.target_id == tab.target_id != existing_tab.target_id
-    assert len(remote.tabs) == 2
-    assert str(await tab.evaluate("location.href")).endswith("simple_editor.html")
-    existing_url = await existing_tab.evaluate("location.href")
-    assert existing_url == sample_file("groceries.html")
+    assert not await _wait_for_exit(process, 1), "the browser was closed"
+    assert os.path.isdir(browser.config.user_data_dir)
 
-    # once it is closed, a new one is opened
-    await tab.close()
-    another_tab = await remote.get(sample_file("profile.html"))
+    # it can still be stopped completely
+    await browser.stop()
 
-    assert another_tab.target_id not in (tab.target_id, existing_tab.target_id)
-    assert await existing_tab.evaluate("location.href") == existing_url
-    await remote.stop()
+    assert process.poll() is not None
+    assert not os.path.exists(browser.config.user_data_dir)
 
 
-async def test_get_navigates_first_tab_of_launched_browser(browser: zd.Browser) -> None:
-    initial_tab = browser.main_tab
+async def test_get_navigates_first_tab_of_attached_browser(browser: zd.Browser) -> None:
+    remote = await zd.start(host="127.0.0.1", port=browser.config.port)
 
-    assert await browser.get(sample_file("groceries.html")) is initial_tab
-    assert browser.tabs == [initial_tab]
+    tab = await remote.get(sample_file("groceries.html"))
 
-
-async def test_emulate_focus_keeps_background_tabs_running(
-    create_browser: type[CreateBrowser], headless: bool
-) -> None:
-    ticking_page = (
-        "data:text/html,<script>let ticks = 0; setInterval(() => ticks++, 50)</script>"
-    )
-    browser_context = create_browser(headless=headless)
-    browser_context.config.emulate_focus = True
-    async with browser_context as browser:
-        tabs = [await browser.get(ticking_page, new_tab=True) for _ in range(3)]
-        # no command is sent to the tabs in the meantime
-        await asyncio.sleep(2)
-
-        for tab in tabs:
-            # chrome runs the timer of a background tab once per second
-            assert await tab.evaluate("ticks > 20"), "the tab was throttled"
-            assert await tab.evaluate(
-                "[document.visibilityState, document.hasFocus()]"
-            ) == ["visible", True]
+    assert remote.tabs == [tab]
+    assert browser.main_tab is not None
+    assert tab.target_id == browser.main_tab.target_id
+    await remote.stop(keep_browser_open=True)
 
 
 async def test_add_extension_loads_extension(

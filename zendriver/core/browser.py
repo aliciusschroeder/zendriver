@@ -294,10 +294,6 @@ class Browser:
         self._is_updating = asyncio.Event()
         self.connection = None
         self._proxy_forwarders: List[ProxyForwarder] = []
-        self._attached = False
-        """whether start() attached to a running browser instead of launching one"""
-        self._opened_target_ids: set[cdp.target.TargetID] = set()
-        """targets opened by get(), the only ones it reuses in an attached browser"""
         self._headless_user_agent: (
             tuple[str, cdp.emulation.UserAgentMetadata] | None
         ) = None
@@ -460,14 +456,11 @@ class Browser:
         this function handles waits/sleeps and detects when DOM events fired, so it's the safest
         way of navigating.
 
-        in a browser zendriver attached to (see ``host`` and ``port`` of :py:meth:`zendriver.start`),
-        the tabs which are already open belong to someone else. there, the first tab opened by this
-        method is reused instead, and a new one is opened if there is none. to navigate one of the
-        other tabs, use its own :py:meth:`zendriver.Tab.get`.
-
         :param url: the url to navigate to
         :param new_tab: open new tab
-        :param new_window:  open new window
+        :param new_window:  open new window. chrome slows down the timers of pages in background tabs and
+            stops their animations. a page in a window of its own keeps running, unless the window is
+            minimized or, on windows and macos, completely covered by others
         :param timeout: seconds to wait for the navigation to commit
         :return: Page
         :raises asyncio.TimeoutError: when the navigation does not commit in time
@@ -476,9 +469,6 @@ class Browser:
         """
         if not self.connection:
             raise RuntimeError("Browser not yet started. use await browser.start()")
-
-        if self._attached and not self._get_reusable_tabs():
-            new_tab = True
 
         started = asyncio.get_running_loop().time()
         logger.debug(
@@ -538,7 +528,6 @@ class Browser:
                         url, new_window=new_window, enable_begin_frame_control=True
                     )
                 )
-                self._opened_target_ids.add(target_id)
                 logger.debug(
                     "created target %s for %s after %.3fs",
                     target_id,
@@ -553,7 +542,6 @@ class Browser:
                 )
                 connection = await self._get_tab(target_id)
                 connection.browser = self
-                await self._emulate_focus(connection)
                 return connection
 
             if new_tab or new_window:
@@ -564,7 +552,6 @@ class Browser:
                         enable_begin_frame_control=True,
                     )
                 )
-                self._opened_target_ids.add(target_id)
                 connection = await self._get_tab(target_id)
                 connection.browser = self
             else:
@@ -611,27 +598,12 @@ class Browser:
         await connection.close()
         raise _target_closed_error(connection.target_id)
 
-    async def _emulate_focus(self, connection: tab.Tab) -> None:
-        """
-        the settings of a tab are applied when a command is first sent to it, which
-        for a tab that was only opened may be long after it went to the background
-        """
-        if self.config.emulate_focus:
-            await connection.update_target()
-
-    def _get_reusable_tabs(self) -> List[tab.Tab]:
-        """the open tabs get() may navigate, which excludes those of someone else"""
-        if not self._attached:
-            return self.tabs
-        return [t for t in self.tabs if t.target_id in self._opened_target_ids]
-
     def _get_first_tab(self) -> tuple[tab.Tab, cdp.target.TargetID]:
-        tabs = self._get_reusable_tabs()
-        if not tabs:
+        if not self.tabs:
             raise RuntimeError(
                 "Browser has no open tab to navigate. Use new_tab=True to open one."
             )
-        connection = tabs[0]
+        connection = self.tabs[0]
         connection.browser = self
         if connection.target_id is None:
             raise RuntimeError("Tab has no target to wait for navigation on")
@@ -709,7 +681,6 @@ class Browser:
                 url, new_window=new_window, enable_begin_frame_control=True
             )
         )
-        self._opened_target_ids.add(target_id)
         logger.debug(
             "created target %s for %s after %.3fs",
             target_id,
@@ -828,7 +799,6 @@ class Browser:
         connection = await self._get_tab(target_id)
         if self._should_open_blank_tab(url):
             await connection.send(cdp.page.navigate(url))
-        await self._emulate_focus(connection)
         return connection
 
     async def start(self) -> Browser:
@@ -850,7 +820,6 @@ class Browser:
         else:
             self.config.host = "127.0.0.1"
             self.config.port = util.free_port()
-        self._attached = connect_existing
 
         if not connect_existing:
             logger.debug(
@@ -1235,25 +1204,28 @@ class Browser:
                 else:
                     del self._i
 
-    async def stop(self, timeout: float = 3.0) -> None:
+    async def stop(
+        self, timeout: float = 3.0, *, keep_browser_open: bool = False
+    ) -> None:
         """
         stop the browser.
 
-        a browser zendriver only attached to (see ``host`` and ``port`` of
-        :py:meth:`zendriver.start`) is left running with all of its tabs, and only the
-        connection to it is closed. to close such a browser as well, send
-        ``cdp.browser.close()`` through ``browser.connection`` first.
-
         :param timeout: how long to wait for the browser process to exit after asking
             it to terminate, in seconds, before killing it
+        :param keep_browser_open: only disconnect, and leave the browser running with all
+            of its tabs. for a browser which zendriver did not launch itself, but connected
+            to with ``host`` and ``port``. a browser which zendriver did launch keeps its
+            temporary profile too, which is not removed anymore
         """
-        await self._stop(timeout)
+        await self._stop(timeout, keep_browser_open)
         # only once stopped, so that a stop() which failed or was cancelled
         # leaves the atexit cleanup in place
         asyncio_atexit.unregister(self._atexit_cleanup)
         util.get_registered_instances().discard(self)
 
-    async def _stop(self, timeout: float = 3.0) -> None:
+    async def _stop(
+        self, timeout: float = 3.0, keep_browser_open: bool = False
+    ) -> None:
         if not self.connection and not self._process:
             return
 
@@ -1281,7 +1253,7 @@ class Browser:
                     logger.debug("could not detach from a target: %r", result)
 
         if self.connection and not self.connection.closed:
-            if not self._attached:
+            if not keep_browser_open:
                 try:
                     await self.connection.send(
                         cdp.browser.close(), timeout=STOP_COMMAND_TIMEOUT
@@ -1295,7 +1267,7 @@ class Browser:
 
         # a concurrent stop() may set self._process to None while this one waits
         process = self._process
-        if process:
+        if process and not keep_browser_open:
             try:
                 process.terminate()
                 logger.debug("gracefully stopping browser process")
@@ -1342,7 +1314,8 @@ class Browser:
                 logger.debug("timed out closing a proxy forwarder")
         self._proxy_forwarders.clear()
 
-        await self._cleanup_temporary_profile()
+        if not keep_browser_open:
+            await self._cleanup_temporary_profile()
 
     async def _cleanup_temporary_profile(self) -> None:
         if not self.config or self.config.uses_custom_data_dir:

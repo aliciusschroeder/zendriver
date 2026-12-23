@@ -81,11 +81,6 @@ T = TypeVar("T")
 # seconds a polling attempt started before the deadline gets to finish
 _POLL_GRACE = 0.5
 
-# an expression which starts as an arrow function, such as "async (a, b) => ..."
-_ARROW_FUNCTION = re.compile(
-    r"\s*(?:async\b\s*)?(?:[A-Za-z_$][\w$]*|\((?:[^()]|\([^()]*\))*\))\s*=>"
-)
-
 # what chrome answers when the page navigates while it evaluates an expression
 _NAVIGATION_ERRORS = (
     "Inspected target navigated or closed",
@@ -122,7 +117,7 @@ def _js_operand(expression: str) -> str:
     return f"({expression.rstrip().rstrip(';')}\n)"
 
 
-def _js_call(function: str, args: Sequence[JsonValue] = ()) -> str:
+def _js_call(function: str, args: Sequence[JsonValue]) -> str:
     return f"{_js_operand(function)}({', '.join(map(json.dumps, args))})"
 
 
@@ -1103,30 +1098,20 @@ class Tab(Connection):
         .. code-block::
 
             await tab.evaluate("document.title")
-            await tab.evaluate("() => document.title")
             await tab.evaluate("(a, b) => a + b", args=[1, 2])
 
-        :param expression: a javascript expression, or an arrow function to call
+        :param expression: a javascript expression. a function is only called when ``args`` are given,
+            which may be empty
         :param await_promise: when True, waits for a returned promise to resolve, as needed to get
             the result of an async function
         :param return_by_value: when False, returns the deep serialized value instead of the plain one
-        :param args: arguments to call the expression with, which then has to be a function of any
-            kind. they are passed as JSON
+        :param args: arguments to call the expression with, which then has to be a function. they are
+            passed as JSON
         :raises ProtocolException: when the script throws an error
         """
         if args is not None:
             expression = _js_call(expression, args)
         remote_object = await self._evaluate(expression, await_promise, return_by_value)
-        if (
-            remote_object.type_ == "function"
-            and args is None
-            and _ARROW_FUNCTION.match(expression)
-        ):
-            # evaluating the function itself had no effect. it is only called now, and not
-            # wrapped beforehand, because a script may start with an arrow function as well
-            remote_object = await self._evaluate(
-                _js_call(expression), await_promise, return_by_value
-            )
 
         if return_by_value:
             return cast(JsonValue, remote_object.value)

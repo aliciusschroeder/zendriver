@@ -146,7 +146,6 @@ class Config:
         disable_webrtc: Optional[bool] = True,
         disable_webgl: Optional[bool] = False,
         screen: Optional[Screen] = None,
-        emulate_focus: bool = False,
         **kwargs: Any,
     ):
         """
@@ -173,10 +172,6 @@ class Config:
                as well as some scripts and patching useful for debugging (for example, ensuring shadow-root is always in "open" mode)
         :param screen: the :class:`Screen` a headless browser should report to pages,
                instead of Chrome's 800x600 default. Ignored when not headless
-        :param emulate_focus: when set to True, every tab behaves as if it was focused and in front,
-               so that several tabs can work in parallel. Without it, Chrome runs the timers of
-               background tabs at most once per second and stops their animation frames.
-               Pages then never see their tab as hidden or unfocused
 
         :param kwargs:
         """
@@ -205,7 +200,6 @@ class Config:
         self.disable_webrtc = disable_webrtc
         self.disable_webgl = disable_webgl
         self.screen = screen
-        self.emulate_focus = emulate_focus
         self._extensions: list[PathLike] = []
 
         if sandbox and is_root():

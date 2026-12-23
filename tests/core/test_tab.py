@@ -1060,54 +1060,13 @@ async def test_evaluate_return_by_value_falsy(browser: zd.Browser) -> None:
 
 
 @pytest.mark.parametrize(
-    "expression, expected",
-    [
-        ("() => 1 + 1", 2),
-        ("\n  () => {\n    return 'multi line';\n  };\n", "multi line"),
-        ("() => 3 // comment", 3),
-        ("() => ({a: [1]})", {"a": [1]}),
-        ("unused => 4", 4),
-        ("({a} = {a: 5}, [b] = [(1)]) => a + b", 6),
-        # these are not functions, although they contain or start with one
-        ("(() => 7)()", 7),
-        ("() => 1, 8", 8),
-        ("() => {}; 9", 9),
-    ],
-)
-async def test_evaluate_calls_arrow_function(
-    browser: zd.Browser, expression: str, expected: Any
-) -> None:
-    tab = browser.main_tab
-    assert tab is not None
-
-    assert await tab.evaluate(expression) == expected
-
-
-async def test_evaluate_calls_async_arrow_function(browser: zd.Browser) -> None:
-    tab = browser.main_tab
-    assert tab is not None
-
-    assert await tab.evaluate("async () => 1", await_promise=True) == 1
-
-
-async def test_evaluate_calls_arrow_function_once(browser: zd.Browser) -> None:
-    tab = browser.main_tab
-    assert tab is not None
-    await tab.evaluate("window.calls = 0")
-
-    assert await tab.evaluate("() => ++window.calls") == 1
-    assert await tab.evaluate("window.calls") == 1
-
-
-@pytest.mark.parametrize(
     "expression",
     [
+        "() => { window.called = true }",
         "window.assigned = () => { window.called = true }",
-        "(window.assigned = () => { window.called = true })",
-        "(() => () => { window.called = true })()",
     ],
 )
-async def test_evaluate_does_not_call_other_function_results(
+async def test_evaluate_does_not_call_function_without_args(
     browser: zd.Browser, expression: str
 ) -> None:
     tab = browser.main_tab
@@ -1138,12 +1097,21 @@ async def test_evaluate_passes_arguments(
     assert await tab.evaluate(function, args=args) == expected
 
 
+async def test_evaluate_awaits_async_function(browser: zd.Browser) -> None:
+    tab = browser.main_tab
+    assert tab is not None
+
+    result = await tab.evaluate("async n => n + 1", await_promise=True, args=[1])
+
+    assert result == 2
+
+
 async def test_evaluate_raises_error_of_function(browser: zd.Browser) -> None:
     tab = browser.main_tab
     assert tab is not None
 
     with pytest.raises(ProtocolException, match="boom"):
-        await tab.evaluate("() => { throw new Error('boom') }")
+        await tab.evaluate("() => { throw new Error('boom') }", args=[])
 
 
 def html_url(html: str) -> str:

@@ -24,14 +24,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A timeout or cancellation that arrives while `Element.mouse_click` flashes the element is no longer swallowed, so `asyncio.wait_for` and `task.cancel()` take effect
 - A command that times out or is cancelled while zendriver enables a CDP domain for an event handler no longer makes every later command on that connection enable the domain again and wait behind the pending one, for example while an `alert()` blocks the page
 - Before Python 3.12, a cancellation that arrives together with the response to a command sent with a `timeout` is no longer dropped
-- `Browser.stop()` no longer closes a browser that `start()` only attached to through `host` and `port`, together with everything else open in it. It now only disconnects. To close such a browser as well, send `cdp.browser.close()` through `browser.connection` first
-- `Browser.get()` no longer navigates a tab that was already open in a browser that `start()` only attached to. It reuses the tab opened by an earlier call, or opens a new one
-- `Tab.evaluate()` now calls an arrow function such as `"() => document.title"` and returns its result, instead of always returning `{}`. Other expressions which result in a function, such as an assignment, are still not called
 
 ### Added
 
-- `Config(emulate_focus=True)`, or `zendriver.start(emulate_focus=True)`, keeps background tabs running at full speed, so that several tabs can work in parallel. Without it, Chrome runs their timers at most once per second and stops their animation frames
-- `Tab.evaluate()` can pass arguments to a function: `tab.evaluate("(a, b) => a + b", args=[1, 2])`
+- `Browser.stop(keep_browser_open=True)` only disconnects and leaves the browser running with all of its tabs, for a browser that `start()` connected to through `host` and `port`. By default, `stop()` still closes the browser
+- `Tab.evaluate()` can call a function with arguments: `tab.evaluate("(a, b) => a + b", args=[1, 2])`. Without `args`, it evaluates the expression as before
 - `Tab.wait_for_function()` waits until javascript returns a truthy value, also across navigations, and returns that value
 - `Tab.add_init_script()` runs a script in every new document before the scripts of the page. Unlike sending `cdp.page.add_script_to_evaluate_on_new_document()` alone, it also enables the page domain, without which Chrome accepts the script but never runs it
 - `Tab.select()` and `Tab.select_all()` accept `visible=True` to skip hidden elements, for pages which keep a hidden copy of an element. `Element.is_visible()` checks a single element

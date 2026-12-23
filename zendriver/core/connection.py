@@ -553,7 +553,6 @@ class Connection(metaclass=CantTouchThis):
         self.manually_enabled_domains.clear()
         self.__dict__.pop("_prep_headless_done", None)
         self.__dict__.pop("_prep_expert_done", None)
-        self.__dict__.pop("_prep_focus_done", None)
         self._fail_pending_transactions(
             ProtocolException("target session was detached")
         )
@@ -721,8 +720,6 @@ class Connection(metaclass=CantTouchThis):
                     await self._prepare_expert()
                 if browser.config.headless:
                     await self._prepare_headless()
-                if browser.config.emulate_focus:
-                    await self._prepare_focus()
         if not self.listener or not self.listener.running:
             self.listener = Listener(self)
 
@@ -1031,20 +1028,6 @@ class Connection(metaclass=CantTouchThis):
 
             await self._send_oneshot(cdp.page.enable())
         setattr(self, "_prep_expert_done", True)
-
-    async def _prepare_focus(self) -> None:
-        """
-        have the page behave as if its tab was focused and in front. chrome runs the
-        timers of a background tab at most once per second and stops its animation frames
-        """
-        if getattr(self, "_prep_focus_done", None):
-            return
-        if self.target is None or self.target.type_ != "page":
-            return
-        await self._send_oneshot(
-            cdp.emulation.set_focus_emulation_enabled(enabled=True)
-        )
-        setattr(self, "_prep_focus_done", True)
 
     def _next_message_id(self) -> int:
         """

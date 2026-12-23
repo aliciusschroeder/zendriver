@@ -67,8 +67,6 @@ async def start(
 
     :param port: if you connect to an existing debuggable session, you can specify the port here
                  if both host and port are provided, zendriver will not start a local chrome browser!
-                 such a browser is not closed by browser.stop(), and browser.get() does not navigate
-                 the tabs which are already open in it.
 
     :param host: if you connect to an existing debuggable session, you can specify the host here
                  if both host and port are provided, zendriver will not start a local chrome browser!
