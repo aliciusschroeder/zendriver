@@ -570,18 +570,37 @@ class Element:
         ``display: none`` or ``visibility: hidden``. an element which is transparent, covered by
         another one or scrolled out of view still counts as visible.
         """
-        return bool(
-            await self.apply(
-                """
-                (elem) => {
-                    if (!elem.checkVisibility()) return false;
-                    if (getComputedStyle(elem).visibility !== "visible") return false;
-                    const rect = elem.getBoundingClientRect();
-                    return rect.width > 0 && rect.height > 0;
-                }
-                """
+        # in an isolated world, the functions used here are not the ones of the page, which may
+        # have replaced them to observe calls. it is not a user gesture either, see
+        # Tab.wait_for_function
+        frame_tree = await self._tab.send(cdp.page.get_frame_tree())
+        context_id = await self._tab.send(
+            cdp.page.create_isolated_world(frame_tree.frame.id_)
+        )
+        remote_object = await self._tab.send(
+            cdp.dom.resolve_node(
+                backend_node_id=self.backend_node_id, execution_context_id=context_id
             )
         )
+        result, exception_details = await self._tab.send(
+            cdp.runtime.call_function_on(
+                """
+                function () {
+                    if (!this.checkVisibility()) return false;
+                    if (getComputedStyle(this).visibility !== "visible") return false;
+                    const rect = this.getBoundingClientRect();
+                    return rect.width > 0 && rect.height > 0;
+                }
+                """,
+                object_id=remote_object.object_id,
+                return_by_value=True,
+            )
+        )
+        if exception_details:
+            from .connection import ProtocolException
+
+            raise ProtocolException(exception_details)
+        return bool(result.value)
 
     async def get_position(self, abs: bool = False) -> Position | None:
         if not self._remote_object or not self.parent or not self.object_id:

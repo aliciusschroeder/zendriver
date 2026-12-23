@@ -1281,6 +1281,42 @@ async def test_select_visible_searches_frames(browser: zd.Browser) -> None:
     assert item.text == "visible"
 
 
+# records what a page can notice of zendriver, without any help of zendriver
+OBSERVING_PAGE = """
+<p id="hidden" style="display: none">hidden</p><p id="shown">shown</p>
+<script>
+    const activations = [], calls = []
+    setInterval(() => activations.push(navigator.userActivation.hasBeenActive), 50)
+    function observe(owner, name) {
+        const original = owner[name]
+        owner[name] = function (...args) {
+            calls.push(name)
+            return original.apply(this, args)
+        }
+    }
+    observe(Element.prototype, "checkVisibility")
+    observe(Element.prototype, "getBoundingClientRect")
+    observe(window, "getComputedStyle")
+</script>
+"""
+
+
+async def test_page_does_not_notice_waiting_and_visibility_checks(
+    browser: zd.Browser,
+) -> None:
+    tab = await browser.get(html_url(OBSERVING_PAGE))
+
+    await tab.wait_for_function("activations.length > 5")
+    with pytest.raises(asyncio.TimeoutError):
+        await tab.select("#hidden", timeout=0.5, visible=True)
+    assert await (await tab.select("#shown", visible=True)).is_visible()
+    await tab.wait_for_function("n => activations.length > n", args=[20])
+
+    # evaluate() counts as a user gesture itself, so this reads what was recorded before
+    activated, calls = "activations.some(Boolean)", "calls"
+    assert await tab.wait_for_function(f"[{activated}, {calls}]") == [False, []]
+
+
 async def test_evaluate_stress_test_complex_objects(browser: zd.Browser) -> None:
     tab = await browser.get(sample_file("complex_object.html"))
     await tab.wait_for_ready_state("complete")

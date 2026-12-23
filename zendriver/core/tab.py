@@ -1074,6 +1074,11 @@ class Tab(Connection):
 
         the script also runs in iframes, except for out-of-process ones (see :py:meth:`get_frames`).
 
+        the page itself does not notice that a script was added, but it can see everything the script
+        does, like its global variables. replacing a builtin such as ``window.fetch`` is easy to detect,
+        since its source code is no longer native. to read network traffic, use :py:meth:`expect_response`
+        or :py:meth:`add_handler` instead, which work outside of the page.
+
         :param script: javascript source code
         :return: identifier to remove the script again with
             ``tab.send(cdp.page.remove_script_to_evaluate_on_new_document(identifier))``
@@ -1123,7 +1128,11 @@ class Tab(Connection):
         )
 
     async def _evaluate(
-        self, expression: str, await_promise: bool, return_by_value: bool
+        self,
+        expression: str,
+        await_promise: bool,
+        return_by_value: bool,
+        user_gesture: bool = True,
     ) -> cdp.runtime.RemoteObject:
         ser: cdp.runtime.SerializationOptions | None = None
         if not return_by_value:
@@ -1136,7 +1145,7 @@ class Tab(Connection):
         remote_object, errors = await self.send(
             cdp.runtime.evaluate(
                 expression=expression,
-                user_gesture=True,
+                user_gesture=user_gesture,
                 await_promise=await_promise,
                 return_by_value=return_by_value,
                 allow_unsafe_eval_blocked_by_csp=True,
@@ -1691,7 +1700,12 @@ class Tab(Connection):
         async def _poll() -> JsonValue:
             while True:
                 try:
-                    result = (await self._evaluate(script, True, True)).value
+                    # as a user gesture, which evaluate() uses, the polling would make the
+                    # page see an uninterrupted user activation without any input
+                    remote_object = await self._evaluate(
+                        script, True, True, user_gesture=False
+                    )
+                    result = remote_object.value
                 except ProtocolException as e:
                     if not (e.message or "").startswith(_NAVIGATION_ERRORS):
                         raise
