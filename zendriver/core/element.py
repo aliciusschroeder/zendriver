@@ -928,10 +928,8 @@ class Element:
         viewport = pos.to_viewport(float(scale if scale else 1))
         await self.tab.sleep()
 
-        data = await self._tab.send(
-            cdp.page.capture_screenshot(
-                format, clip=viewport, capture_beyond_viewport=True
-            )
+        data = await self._tab._capture_screenshot(
+            format, capture_beyond_viewport=True, clip=viewport
         )
 
         if not data:
