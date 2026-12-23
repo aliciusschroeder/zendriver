@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A command that times out or is cancelled while zendriver enables a CDP domain for an event handler no longer makes every later command on that connection enable the domain again and wait behind the pending one, for example while an `alert()` blocks the page
 - Before Python 3.12, a cancellation that arrives together with the response to a command sent with a `timeout` is no longer dropped
 - `Tab.wait_for_ready_state()`, `Tab.is_scrolled_to_bottom()`, `Tab.set_user_agent()` and `Element.get_position(abs=True)` no longer make the page see a user activation without any input
+- The target of a cross-site iframe nested in another cross-site iframe no longer stays in `Browser.targets` for the life of a headless browser when the page navigates away before `Browser.update_targets()` or `Tab.get_frames()` has seen the iframe
 
 ### Added
 
