@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import datetime
+import json
 import logging
 import pathlib
 import re
@@ -19,6 +20,7 @@ from typing import (
     List,
     Literal,
     Optional,
+    Sequence,
     Tuple,
     TypeVar,
     Union,
@@ -79,6 +81,20 @@ T = TypeVar("T")
 # seconds a polling attempt started before the deadline gets to finish
 _POLL_GRACE = 0.5
 
+# an expression which is a function written out, such as "async (a, b) => ..." or "function () {...}"
+_FUNCTION_LITERAL = re.compile(
+    r"\s*(?:async\b\s*)?"
+    r"(?:function\b|(?:[A-Za-z_$][\w$]*|\((?:[^()]|\([^()]*\))*\))\s*=>)"
+)
+
+# what chrome answers when the page navigates while it evaluates an expression
+_NAVIGATION_ERRORS = (
+    "Inspected target navigated or closed",
+    "Execution context was destroyed",
+    "Cannot find context with specified id",
+    "Cannot find default execution context",
+)
+
 
 async def _poll_with_timeout(
     poll: Awaitable[T], timeout: Union[int, float], message: str
@@ -100,6 +116,35 @@ async def _poll_with_timeout(
         return await _wait_for(poll, timeout + _POLL_GRACE)
     except asyncio.TimeoutError:
         raise asyncio.TimeoutError(message) from None
+
+
+def _js_operand(expression: str) -> str:
+    """parenthesizes an expression, which may end with a semicolon or a line comment"""
+    return f"({expression.rstrip().rstrip(';')}\n)"
+
+
+def _js_call(function: str, args: Sequence[JsonValue]) -> str:
+    return f"{_js_operand(function)}({', '.join(map(json.dumps, args))})"
+
+
+async def _filter_visible(items: List[Element]) -> List[Element]:
+    visible: set[int] = set()
+    by_tab: dict[int, List[Element]] = {}
+    for item in items:
+        by_tab.setdefault(id(item.tab), []).append(item)
+    for tab_items in by_tab.values():
+        try:
+            results = await element.find_visible(
+                tab_items[0].tab, [item.backend_node_id for item in tab_items]
+            )
+        except ProtocolException:
+            # the page navigated, or removed the frame, in the meantime
+            logger.debug("could not check visibility", exc_info=True)
+            continue
+        visible.update(
+            id(item) for item, result in zip(tab_items, results) if result is True
+        )
+    return [item for item in items if id(item) in visible]
 
 
 class Tab(Connection):
@@ -480,6 +525,7 @@ class Tab(Connection):
         selector: str,
         timeout: Union[int, float] = 10,
         include_frames: bool = False,
+        visible: bool = False,
     ) -> Element:
         """
         find single element by css selector.
@@ -488,25 +534,30 @@ class Tab(Connection):
         :param selector: css selector, eg a[href], button[class*=close], a > img[src]
         :param timeout: raise timeout exception when after this many seconds nothing is found.
         :param include_frames: whether to also search iframes, including out-of-process iframes (see :py:meth:`get_frames`).
+        :param visible: whether to skip elements which are not visible (see :py:meth:`Element.is_visible`),
+            for pages which keep a hidden copy of an element
         """
         loop = asyncio.get_running_loop()
         start_time = loop.time()
 
         selector = selector.strip()
-        message = (
-            f"Timeout ({timeout}s) waiting for element with selector: '{selector}'"
-        )
+        message = f"Timeout ({timeout}s) waiting for {'visible ' if visible else ''}element with selector: '{selector}'"
 
         async def _poll() -> Element:
             while True:
-                if include_frames:
-                    items = await self._query_selector_all_with_frames(selector)
+                if include_frames or visible:
+                    if include_frames:
+                        items = await self._query_selector_all_with_frames(selector)
+                    else:
+                        items = await self.query_selector_all(selector)
+                    if visible:
+                        items = await _filter_visible(items)
                     if items:
                         return items[0]
                 else:
-                    item = await self.query_selector(selector)
-                    if item:
-                        return item
+                    first_item = await self.query_selector(selector)
+                    if first_item:
+                        return first_item
 
                 if loop.time() - start_time > timeout:
                     raise asyncio.TimeoutError(message)
@@ -561,6 +612,7 @@ class Tab(Connection):
         selector: str,
         timeout: Union[int, float] = 10,
         include_frames: bool = False,
+        visible: bool = False,
     ) -> List[Element]:
         """
         find multiple elements by css selector.
@@ -570,14 +622,13 @@ class Tab(Connection):
         :param selector: css selector, eg a[href], button[class*=close], a > img[src]
         :param timeout: raise timeout exception when after this many seconds nothing is found.
         :param include_frames: whether to include results in iframes, including out-of-process iframes (see :py:meth:`get_frames`).
+        :param visible: whether to skip elements which are not visible (see :py:meth:`Element.is_visible`)
         """
 
         loop = asyncio.get_running_loop()
         now = loop.time()
         selector = selector.strip()
-        message = (
-            f"Timeout ({timeout}s) waiting for any element with selector: '{selector}'"
-        )
+        message = f"Timeout ({timeout}s) waiting for any {'visible ' if visible else ''}element with selector: '{selector}'"
 
         async def _poll() -> List[Element]:
             while True:
@@ -586,6 +637,8 @@ class Tab(Connection):
                 else:
                     items = await self.query_selector_all(selector)
 
+                if visible:
+                    items = await _filter_visible(items)
                 if items:
                     return items
 
@@ -1024,9 +1077,87 @@ class Tab(Connection):
         )
         self._invalidate_dom_document()
 
+    async def add_init_script(self, script: str) -> cdp.page.ScriptIdentifier:
+        """
+        runs a script in every document this tab loads from now on, before any script of
+        the page itself. the document which is already loaded is not affected.
+
+        to run it in the first page of a new tab too, open the tab empty:
+
+        .. code-block::
+
+            tab = await browser.get("about:blank", new_tab=True)
+            await tab.add_init_script("window.startedAt = Date.now()")
+            await tab.get("https://example.com")
+
+        the script also runs in iframes, except for out-of-process ones (see :py:meth:`get_frames`).
+
+        the page itself does not notice that a script was added, but it can see everything the script
+        does, like its global variables. replacing a builtin such as ``window.fetch`` is easy to detect,
+        since its source code is no longer native. to read network traffic, use :py:meth:`expect_response`
+        or :py:meth:`add_handler` instead, which work outside of the page.
+
+        :param script: javascript source code
+        :return: identifier to remove the script again with
+            ``tab.send(cdp.page.remove_script_to_evaluate_on_new_document(identifier))``
+        """
+        # chrome accepts the script without the page domain too, but never runs it then
+        await self.send(cdp.page.enable())
+        return await self.send(
+            cdp.page.add_script_to_evaluate_on_new_document(source=script)
+        )
+
     async def evaluate(
-        self, expression: str, await_promise: bool = False, return_by_value: bool = True
+        self,
+        expression: str,
+        await_promise: bool = False,
+        return_by_value: bool = True,
+        *,
+        args: Sequence[JsonValue] | None = None,
+        user_gesture: bool = True,
     ) -> JsonValue:
+        """
+        evaluates javascript in the page and returns the result.
+
+        .. code-block::
+
+            await tab.evaluate("document.title")
+            await tab.evaluate("(a, b) => a + b", args=[1, 2])
+
+        :param expression: a javascript expression. a function is only called when ``args`` are given,
+            which may be empty
+        :param await_promise: when True, waits for a returned promise to resolve, as needed to get
+            the result of an async function
+        :param return_by_value: when False, returns the deep serialized value instead of the plain one
+        :param args: arguments to call the expression with, which then has to be a function. they are
+            passed as JSON
+        :param user_gesture: whether to run the script as if the user had just interacted with the page,
+            which allows it to open popups, for example. the page can see this in
+            ``navigator.userActivation``, so set it to False to leave no such trace
+        :raises ProtocolException: when the script throws an error
+        """
+        if args is not None:
+            expression = _js_call(expression, args)
+        remote_object = await self._evaluate(
+            expression, await_promise, return_by_value, user_gesture
+        )
+
+        if return_by_value:
+            return cast(JsonValue, remote_object.value)
+        # deep_serialized_value is guaranteed to be present when
+        # serialization_options.serialization="deep"
+        return cast(
+            JsonValue,
+            cast(DeepSerializedValue, remote_object.deep_serialized_value).value,
+        )
+
+    async def _evaluate(
+        self,
+        expression: str,
+        await_promise: bool,
+        return_by_value: bool,
+        user_gesture: bool,
+    ) -> cdp.runtime.RemoteObject:
         ser: cdp.runtime.SerializationOptions | None = None
         if not return_by_value:
             ser = cdp.runtime.SerializationOptions(
@@ -1038,7 +1169,7 @@ class Tab(Connection):
         remote_object, errors = await self.send(
             cdp.runtime.evaluate(
                 expression=expression,
-                user_gesture=True,
+                user_gesture=user_gesture,
                 await_promise=await_promise,
                 return_by_value=return_by_value,
                 allow_unsafe_eval_blocked_by_csp=True,
@@ -1047,15 +1178,7 @@ class Tab(Connection):
         )
         if errors:
             raise ProtocolException(errors)
-
-        if return_by_value:
-            return cast(JsonValue, remote_object.value)
-        # deep_serialized_value is guaranteed to be present when
-        # serialization_options.serialization="deep"
-        return cast(
-            JsonValue,
-            cast(DeepSerializedValue, remote_object.deep_serialized_value).value,
-        )
+        return remote_object
 
     @overload
     async def js_dumps(
@@ -1501,7 +1624,8 @@ class Tab(Connection):
         return bool(
             await self.evaluate(
                 "Math.ceil(window.scrollY + window.innerHeight)"
-                " >= document.documentElement.scrollHeight"
+                " >= document.documentElement.scrollHeight",
+                user_gesture=False,
             )
         )
 
@@ -1561,6 +1685,74 @@ class Tab(Connection):
 
         return await _poll_with_timeout(_poll(), timeout, message)
 
+    async def wait_for_function(
+        self,
+        expression: str,
+        timeout: Union[int, float] = 10,
+        *,
+        args: Sequence[JsonValue] | None = None,
+        interval: float = 0.1,
+    ) -> JsonValue:
+        """
+        waits until javascript returns a truthy value, and returns that value.
+        keeps waiting when the page navigates in the meantime.
+
+        .. code-block::
+
+            await tab.wait_for_function("window.results?.length")
+            await tab.wait_for_function("n => document.querySelectorAll('li').length >= n", args=[5])
+
+        :param expression: a javascript expression, or a function to call. a function of the page, such as
+            ``window.jQuery``, is only called when ``args`` are given, and otherwise waited for.
+            a returned promise is awaited.
+            the value has to be serializable as JSON, so check for an element with ``!!document.querySelector(...)``
+        :param timeout: raise timeout exception when after this many seconds the value is still falsy
+        :param args: arguments to call the function with. they are passed as JSON
+        :param interval: seconds between two evaluations
+        :raises asyncio.TimeoutError:
+        :raises ProtocolException: when the script throws an error
+        """
+        loop = asyncio.get_running_loop()
+        start_time = loop.time()
+        message = f"Timeout ({timeout}s) waiting for function: '{expression}'"
+        # calling a function of the page which is only waited for would have side effects
+        call = args is not None or _FUNCTION_LITERAL.match(expression) is not None
+        # the expression is an argument, so that it can not see the names used here
+        script = (
+            "(async (value, call, ...args) => {"
+            " if (call && typeof value === 'function') value = value(...args);"
+            " value = await value;"
+            " return value ? [value] : null;"
+            f" }})({', '.join([_js_operand(expression), *map(json.dumps, [call, *(args or ())])])})"
+        )
+
+        async def _poll() -> JsonValue:
+            while True:
+                try:
+                    # as a user gesture, which evaluate() uses, the polling would make the
+                    # page see an uninterrupted user activation without any input
+                    remote_object = await self._evaluate(
+                        script, True, True, user_gesture=False
+                    )
+                    result = remote_object.value
+                except ProtocolException as e:
+                    if not (e.message or "").startswith(_NAVIGATION_ERRORS):
+                        raise
+                    logger.debug("page navigated while waiting for a function")
+                    result = None
+                if result:
+                    return cast(JsonValue, result[0])
+
+                if loop.time() - start_time > timeout:
+                    raise asyncio.TimeoutError(message)
+
+                # the last attempt is made at the deadline
+                await asyncio.sleep(
+                    max(0, min(interval, start_time + timeout - loop.time()))
+                )
+
+        return await _poll_with_timeout(_poll(), timeout, message)
+
     async def wait_for_ready_state(
         self,
         until: Literal["loading", "interactive", "complete"] = "interactive",
@@ -1582,7 +1774,9 @@ class Tab(Connection):
 
         async def _poll() -> bool:
             while True:
-                ready_state = await self.evaluate("document.readyState")
+                ready_state = await self.evaluate(
+                    "document.readyState", user_gesture=False
+                )
                 if ready_state in reached:
                     return True
                 await asyncio.sleep(0.1)
@@ -2178,7 +2372,7 @@ class Tab(Connection):
         :rtype:
         """
         if not user_agent:
-            existing_ua = await self.evaluate("navigator.userAgent")
+            existing_ua = await self.evaluate("navigator.userAgent", user_gesture=False)
             if not isinstance(existing_ua, str) or not existing_ua:
                 raise ValueError(
                     "Could not read existing user agent from navigator object"

@@ -28,7 +28,7 @@ from websockets.asyncio.server import ServerConnection, serve
 from websockets.exceptions import ConnectionClosed
 
 import zendriver as zd
-from tests.conftest import CreateBrowser
+from tests.conftest import BrowserMode, CreateBrowser, TestConfig
 from tests.sample_data import sample_file
 from zendriver import cdp
 from zendriver.core import util
@@ -1431,6 +1431,153 @@ async def test_start_connects_to_existing_browser_by_host_name(
     await tab.wait_for_ready_state("complete")
     assert await tab.evaluate("document.title") == "Grocery List"
     await remote.stop()
+
+
+async def _wait_for_exit(process: subprocess.Popen[bytes], seconds: float) -> bool:
+    for _ in range(round(seconds / 0.1)):
+        if process.poll() is not None:
+            return True
+        await asyncio.sleep(0.1)
+    return False
+
+
+async def test_stop_closes_attached_browser_by_default(browser: zd.Browser) -> None:
+    process = browser._process
+    assert process is not None
+    remote = await zd.start(host="127.0.0.1", port=browser.config.port)
+
+    await remote.stop()
+
+    assert await _wait_for_exit(process, 10)
+
+
+async def test_stop_can_keep_attached_browser_open(browser: zd.Browser) -> None:
+    tab = browser.main_tab
+    assert tab is not None
+    process = browser._process
+    assert process is not None
+    remote = await zd.start(host="127.0.0.1", port=browser.config.port)
+
+    await remote.stop(keep_browser_open=True)
+
+    assert remote.connection is not None and remote.connection.closed
+    assert remote not in util.get_registered_instances()
+    # a browser which was told to close takes a moment to exit
+    assert not await _wait_for_exit(process, 1), "the attached browser was closed"
+    assert await tab.evaluate("1 + 1") == 2
+
+
+async def test_stop_can_keep_launched_browser_open(browser: zd.Browser) -> None:
+    process = browser._process
+    assert process is not None
+
+    await browser.stop(keep_browser_open=True)
+
+    assert not await _wait_for_exit(process, 1), "the browser was closed"
+    assert os.path.isdir(browser.config.user_data_dir)
+
+    # it can still be stopped completely
+    await browser.stop()
+
+    assert process.poll() is not None
+    assert not os.path.exists(browser.config.user_data_dir)
+
+
+async def test_stop_keeps_context_only_without_dispose_on_detach(
+    browser: zd.Browser, caplog: pytest.LogCaptureFixture
+) -> None:
+    remote = await zd.start(host="127.0.0.1", port=browser.config.port)
+    disposed = await remote.create_context("about:blank")
+    kept = await remote.create_context(
+        "about:blank",
+        dispose_on_detach=False,
+        proxy_server="http://user:password@127.0.0.1:1",
+    )
+    ids = disposed.target_id, kept.target_id
+
+    await remote.stop(keep_browser_open=True)
+
+    assert "authenticated proxy" in caplog.text
+    for _ in range(50):
+        target_ids = {target.target_id for target in await browser._get_targets()}
+        if ids[0] not in target_ids:
+            break
+        await asyncio.sleep(0.1)
+    assert ids[0] not in target_ids
+    assert ids[1] in target_ids
+
+
+async def test_get_navigates_first_tab_of_attached_browser(browser: zd.Browser) -> None:
+    remote = await zd.start(host="127.0.0.1", port=browser.config.port)
+
+    tab = await remote.get(sample_file("groceries.html"))
+
+    assert remote.tabs == [tab]
+    assert browser.main_tab is not None
+    assert tab.target_id == browser.main_tab.target_id
+    await remote.stop(keep_browser_open=True)
+
+
+async def test_emulate_focus_keeps_background_tabs_running(
+    create_browser: type[CreateBrowser], headless: bool
+) -> None:
+    ticking_page = (
+        "data:text/html,<script>let ticks = 0; setInterval(() => ticks++, 50)</script>"
+    )
+    browser_context = create_browser(headless=headless)
+    browser_context.config.emulate_focus = True
+    async with browser_context as browser:
+        tabs = [await browser.get(ticking_page, new_tab=True) for _ in range(3)]
+        # no command is sent to the tabs in the meantime
+        await asyncio.sleep(2)
+
+        for tab in tabs:
+            # chrome runs the timer of a background tab once per second
+            assert await tab.evaluate("ticks > 20"), "the tab was throttled"
+            assert await tab.evaluate(
+                "[document.visibilityState, document.hasFocus()]"
+            ) == ["visible", True]
+
+
+async def test_emulate_focus_covers_popups(
+    create_browser: type[CreateBrowser], headless: bool
+) -> None:
+    browser_context = create_browser(headless=headless)
+    browser_context.config.emulate_focus = True
+    async with browser_context as browser:
+        tab = await browser.get("about:blank")
+        await tab.evaluate(
+            """
+            const popup = window.open("about:blank")
+            popup.document.write(
+                "<script>let ticks = 0; setInterval(() => ticks++, 50);"
+                + "window.read = () => [ticks > 20, document.visibilityState]<\\/script>"
+            )
+            window.read = () => popup.read()
+            1"""
+        )
+        await browser.get("about:blank", new_tab=True)
+        await asyncio.sleep(2)
+
+        # read through the opener, so that no command is sent to the popup
+        assert await tab.evaluate("read()") == [True, "visible"]
+
+
+@pytest.mark.parametrize("emulate_focus", [True, False])
+async def test_get_returns_when_page_opens_dialog(
+    create_browser: type[CreateBrowser], emulate_focus: bool
+) -> None:
+    if TestConfig.BROWSER_MODE == BrowserMode.HEADLESS:
+        pytest.skip("a headless tab with an open dialog can not be prepared")
+    browser_context = create_browser(headless=False)
+    browser_context.config.emulate_focus = emulate_focus
+    async with browser_context as browser:
+        tab = await asyncio.wait_for(
+            browser.get("data:text/html,<script>alert(1)</script>", new_tab=True), 5
+        )
+        # answered by the browser rather than the page, so it must not wait for the page
+        with contextlib.suppress(ProtocolException):
+            await tab.send(cdp.page.handle_java_script_dialog(True), timeout=3)
 
 
 async def test_add_extension_loads_extension(

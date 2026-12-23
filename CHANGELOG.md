@@ -24,9 +24,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A timeout or cancellation that arrives while `Element.mouse_click` flashes the element is no longer swallowed, so `asyncio.wait_for` and `task.cancel()` take effect
 - A command that times out or is cancelled while zendriver enables a CDP domain for an event handler no longer makes every later command on that connection enable the domain again and wait behind the pending one, for example while an `alert()` blocks the page
 - Before Python 3.12, a cancellation that arrives together with the response to a command sent with a `timeout` is no longer dropped
+- `Tab.wait_for_ready_state()`, `Tab.is_scrolled_to_bottom()`, `Tab.set_user_agent()` and `Element.get_position(abs=True)` no longer make the page see a user activation without any input
 - The target of a cross-site iframe nested in another cross-site iframe no longer stays in `Browser.targets` for the life of a headless browser when the page navigates away before `Browser.update_targets()` or `Tab.get_frames()` has seen the iframe
 
 ### Added
+
+- `Browser.stop(keep_browser_open=True)` only disconnects and leaves the browser running with its tabs, for a browser that `start()` connected to through `host` and `port`. Tabs of `create_context()` need `dispose_on_detach=False` to stay open. By default, `stop()` still closes the browser
+- `Tab.evaluate()` can call a function with arguments: `tab.evaluate("(a, b) => a + b", args=[1, 2])`. Without `args`, it evaluates the expression as before
+- `Tab.evaluate(..., user_gesture=False)` runs a script without the page seeing a user activation. By default, scripts still run as a user gesture
+- `Config(emulate_focus=True)`, or `zendriver.start(emulate_focus=True)`, keeps background tabs running at full speed, so that several tabs can work in parallel. Without it, Chrome runs their timers at most once per second and stops their animation frames. Pages of the same site which are open at once could notice that all of them have the focus
+- `Tab.wait_for_function()` waits until javascript returns a truthy value, also across navigations, and returns that value
+- `Tab.add_init_script()` runs a script in every new document before the scripts of the page. Unlike sending `cdp.page.add_script_to_evaluate_on_new_document()` alone, it also enables the page domain, without which Chrome accepts the script but never runs it
+- `Tab.select()` and `Tab.select_all()` accept `visible=True` to skip hidden elements, for pages which keep a hidden copy of an element. `Element.is_visible()` checks a single element
 
 ### Changed
 

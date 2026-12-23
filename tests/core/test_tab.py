@@ -1,6 +1,7 @@
 import asyncio
 import gc
 import pathlib
+import urllib.parse
 from collections.abc import Awaitable, Callable, Coroutine, Generator
 from typing import Any
 
@@ -1056,6 +1057,332 @@ async def test_evaluate_return_by_value_falsy(browser: zd.Browser) -> None:
     assert await tab.evaluate(expr_template % "#zero") == 0
     assert await tab.evaluate(expr_template % "#empty_array") == []
     assert await tab.evaluate(expr_template % "#null") is None
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "() => { window.called = true }",
+        "window.assigned = () => { window.called = true }",
+    ],
+)
+async def test_evaluate_does_not_call_function_without_args(
+    browser: zd.Browser, expression: str
+) -> None:
+    tab = browser.main_tab
+    assert tab is not None
+
+    await tab.evaluate(expression)
+
+    assert await tab.evaluate("window.called") is None
+
+
+@pytest.mark.parametrize(
+    "function, args, expected",
+    [
+        ("(a, b) => a + b.c", [1, {"c": 2}], 3),
+        ("function (text) { return text }", ['it\'s "</script>"\n\u2028'], None),
+        ("function named(...args) { return args }", [None, True, 1.5, []], None),
+        ("() => 'no arguments'", [], "no arguments"),
+    ],
+)
+async def test_evaluate_passes_arguments(
+    browser: zd.Browser, function: str, args: list[Any], expected: Any
+) -> None:
+    tab = browser.main_tab
+    assert tab is not None
+
+    if expected is None:  # the function returns its arguments
+        expected = args if len(args) > 1 else args[0]
+    assert await tab.evaluate(function, args=args) == expected
+
+
+async def test_evaluate_awaits_async_function(browser: zd.Browser) -> None:
+    tab = browser.main_tab
+    assert tab is not None
+
+    result = await tab.evaluate("async n => n + 1", await_promise=True, args=[1])
+
+    assert result == 2
+
+
+async def test_evaluate_raises_error_of_function(browser: zd.Browser) -> None:
+    tab = browser.main_tab
+    assert tab is not None
+
+    with pytest.raises(ProtocolException, match="boom"):
+        await tab.evaluate("() => { throw new Error('boom') }", args=[])
+
+
+def html_url(html: str) -> str:
+    return "data:text/html," + urllib.parse.quote(html)
+
+
+async def test_add_init_script_runs_before_the_page(browser: zd.Browser) -> None:
+    url = html_url("<script>window.seen = window.early</script>")
+    tab = await browser.get("about:blank", new_tab=True)
+
+    identifier = await tab.add_init_script("window.early = 'init script'")
+
+    assert await tab.evaluate("window.early") is None
+    await tab.get(url)
+    assert await tab.wait_for_function("window.seen") == "init script"
+
+    await tab.evaluate("window.stale = true")
+    await tab.reload()
+    await tab.wait_for_function("!window.stale && document.readyState === 'complete'")
+    assert await tab.evaluate("window.seen") == "init script"
+
+    await tab.send(zd.cdp.page.remove_script_to_evaluate_on_new_document(identifier))
+    await tab.evaluate("window.stale = true")
+    await tab.reload()
+    await tab.wait_for_function("!window.stale && document.readyState === 'complete'")
+    assert await tab.evaluate("window.seen") is None
+
+
+@pytest.mark.parametrize(
+    "expression, args, expected",
+    [
+        ("window.ready && 'expression'", (), "expression"),
+        ("() => window.ready && 'function'", (), "function"),
+        ("async () => window.ready && 'async function'", (), "async function"),
+        ("function (n) { return window.ready && n + 1 }", (1,), 2),
+        ("(a, b) => window.ready && [a, b];", ("x", {"y": 1}), ["x", {"y": 1}]),
+        # truthy in javascript, but not in python
+        ("window.ready && []", (), []),
+        # the names used by the implementation are not visible to the expression
+        ("window.ready && value", (), "global value"),
+    ],
+)
+async def test_wait_for_function_returns_truthy_value(
+    browser: zd.Browser, expression: str, args: tuple[Any, ...], expected: Any
+) -> None:
+    tab = browser.main_tab
+    assert tab is not None
+    await tab.evaluate(
+        "window.value = 'global value'; setTimeout(() => { window.ready = true }, 300)"
+    )
+
+    assert await tab.wait_for_function(expression, 5, args=args) == expected
+
+
+async def test_wait_for_function_times_out(browser: zd.Browser) -> None:
+    tab = browser.main_tab
+    assert tab is not None
+
+    with pytest.raises(asyncio.TimeoutError, match="window.never"):
+        await tab.wait_for_function("window.never", timeout=0.3)
+    # a promise which never resolves is cut off as well
+    with pytest.raises(asyncio.TimeoutError, match="Promise"):
+        await tab.wait_for_function("new Promise(() => {})", timeout=0.3)
+
+
+async def test_wait_for_function_raises_error_of_script(browser: zd.Browser) -> None:
+    tab = browser.main_tab
+    assert tab is not None
+
+    with pytest.raises(ProtocolException, match="boom"):
+        await tab.wait_for_function("() => { throw new Error('boom') }")
+
+
+async def test_wait_for_function_keeps_waiting_across_navigation(
+    browser: zd.Browser,
+) -> None:
+    tab = browser.main_tab
+    assert tab is not None
+    await tab.get("about:blank")
+
+    # the promise is still pending on the old page when it navigates away
+    waiting = asyncio.create_task(
+        tab.wait_for_function(
+            "window.arrived || new Promise(resolve => setTimeout(resolve, 5000))"
+        )
+    )
+    await asyncio.sleep(0.3)
+    assert not waiting.done()
+    await tab.send(
+        zd.cdp.page.navigate(html_url("<script>window.arrived = 'yes'</script>"))
+    )
+
+    assert await asyncio.wait_for(waiting, 4) == "yes"
+
+
+async def test_wait_for_function_raises_when_tab_is_closed(browser: zd.Browser) -> None:
+    tab = await browser.get("about:blank", new_tab=True)
+
+    waiting = asyncio.create_task(tab.wait_for_function("window.never", timeout=30))
+    await asyncio.sleep(0.3)
+    await tab.close()
+
+    with pytest.raises(ProtocolException):
+        await asyncio.wait_for(waiting, 5)
+
+
+HIDDEN_COPIES = """
+<input name="date" value="display" style="display: none">
+<div style="display: none"><input name="date" value="parent"></div>
+<input name="date" value="visibility" style="visibility: hidden">
+<div style="width: 0; height: 0; overflow: hidden"><input name="date" value="size"
+    style="width: 0; height: 0; padding: 0; border: 0"></div>
+"""
+
+
+async def test_select_visible_skips_hidden_elements(browser: zd.Browser) -> None:
+    tab = await browser.get(
+        html_url(
+            HIDDEN_COPIES
+            + '<input name="date" value="first"><input name="date" value="second">'
+            # below the visible part of the page
+            + '<input name="date" value="third" style="margin-top: 5000px">'
+        )
+    )
+    await tab.wait_for_ready_state("complete")
+
+    assert (await tab.select("[name=date]")).value == "display"
+    assert (await tab.select("[name=date]", visible=True)).value == "first"
+    assert [
+        item.value for item in await tab.select_all("[name=date]", visible=True)
+    ] == ["first", "second", "third"]
+    assert [
+        await item.is_visible() for item in await tab.select_all("[name=date]")
+    ] == [False, False, False, False, True, True, True]
+
+
+async def test_select_visible_waits_for_element_to_be_shown(
+    browser: zd.Browser,
+) -> None:
+    tab = await browser.get(html_url(HIDDEN_COPIES))
+    await tab.wait_for_ready_state("complete")
+
+    with pytest.raises(asyncio.TimeoutError, match="visible element"):
+        await tab.select("[name=date]", timeout=0.3, visible=True)
+    with pytest.raises(asyncio.TimeoutError, match="visible element"):
+        await tab.select_all("[name=date]", timeout=0.3, visible=True)
+
+    await tab.evaluate(
+        """setTimeout(() => {
+            document.querySelector("[value=visibility]").style.visibility = "visible"
+        }, 600)"""
+    )
+    assert (await tab.select("[name=date]", visible=True)).value == "visibility"
+
+
+async def test_select_visible_searches_frames(browser: zd.Browser) -> None:
+    tab = await browser.get(
+        html_url(
+            """<iframe style="display: none" srcdoc="<p>hidden frame</p>"></iframe>
+            <iframe srcdoc="<p hidden>hidden</p><p>visible</p>"></iframe>"""
+        )
+    )
+    await tab.wait_for_ready_state("complete")
+
+    item = await tab.select("p", include_frames=True, visible=True)
+
+    assert item.text == "visible"
+
+
+async def test_is_visible_considers_iframes(browser: zd.Browser) -> None:
+    tab = await browser.get(
+        html_url(
+            """<iframe style="visibility: hidden" srcdoc="<p>hidden</p>"></iframe>
+            <iframe style="visibility: hidden" sandbox srcdoc="<p>other origin</p>"></iframe>
+            <iframe style="visibility: hidden" srcdoc="<iframe srcdoc='<p>nested</p>'></iframe>"></iframe>
+            <iframe srcdoc="<p>visible</p>"></iframe>"""
+        )
+    )
+    await tab.wait_for_ready_state("complete")
+
+    items = await tab.select_all("p", include_frames=True)
+    assert len(items) >= 3
+    visible = await tab.select_all("p", include_frames=True, visible=True)
+
+    assert [item.text for item in visible] == ["visible"]
+    assert [item.text for item in items if await item.is_visible()] == ["visible"]
+
+
+async def test_select_visible_of_many_elements(browser: zd.Browser) -> None:
+    tab = await browser.get(html_url("<ul></ul>"))
+    await tab.wait_for_ready_state("complete")
+    await tab.evaluate(
+        "document.querySelector('ul').innerHTML = '<li hidden>x</li><li>x</li>'.repeat(2000)"
+    )
+
+    assert len(await tab.select_all("li", timeout=5, visible=True)) == 2000
+
+
+async def test_wait_for_function_does_not_call_function_of_page(
+    browser: zd.Browser,
+) -> None:
+    tab = browser.main_tab
+    assert tab is not None
+    await tab.evaluate(
+        "window.calls = 0; window.library = function () { window.calls++ }; 1"
+    )
+
+    await tab.wait_for_function("window.library", timeout=1)
+    assert await tab.evaluate("window.calls") == 0
+
+    with pytest.raises(asyncio.TimeoutError):
+        await tab.wait_for_function("window.library", timeout=0, args=[])
+    assert await tab.evaluate("window.calls") == 1
+
+
+async def test_reading_page_state_is_no_user_gesture(browser: zd.Browser) -> None:
+    tab = await browser.get(html_url("<p>page</p>"))
+
+    await tab.wait_for_ready_state("complete")
+    await tab.is_scrolled_to_bottom()
+    await tab.set_user_agent(accept_language="en")
+    assert await (await tab.select("p")).get_position(abs=True)
+
+    assert not await tab.evaluate(
+        "navigator.userActivation.hasBeenActive", user_gesture=False
+    )
+
+
+async def test_evaluate_user_gesture(browser: zd.Browser) -> None:
+    activated = "navigator.userActivation.hasBeenActive"
+    tab = await browser.get(html_url("<p>page</p>"))
+    await tab.wait_for_function("document.readyState === 'complete'")
+
+    assert await tab.evaluate(activated, user_gesture=False) is False
+    assert await tab.evaluate(activated) is True
+
+
+# records what a page can notice of zendriver, without any help of zendriver
+OBSERVING_PAGE = """
+<p id="hidden" style="display: none">hidden</p><p id="shown">shown</p>
+<script>
+    const activations = [], calls = []
+    setInterval(() => activations.push(navigator.userActivation.hasBeenActive), 50)
+    function observe(owner, name) {
+        const original = owner[name]
+        owner[name] = function (...args) {
+            calls.push(name)
+            return original.apply(this, args)
+        }
+    }
+    observe(Element.prototype, "checkVisibility")
+    observe(Element.prototype, "getBoundingClientRect")
+    observe(window, "getComputedStyle")
+</script>
+"""
+
+
+async def test_page_does_not_notice_waiting_and_visibility_checks(
+    browser: zd.Browser,
+) -> None:
+    tab = await browser.get(html_url(OBSERVING_PAGE))
+
+    await tab.wait_for_function("activations.length > 5")
+    with pytest.raises(asyncio.TimeoutError):
+        await tab.select("#hidden", timeout=0.5, visible=True)
+    assert await (await tab.select("#shown", visible=True)).is_visible()
+    await tab.wait_for_function("n => activations.length > n", args=[6])
+
+    # evaluate() counts as a user gesture itself, so this reads what was recorded before
+    activated, calls = "activations.some(Boolean)", "calls"
+    assert await tab.wait_for_function(f"[{activated}, {calls}]") == [False, []]
 
 
 async def test_evaluate_stress_test_complex_objects(browser: zd.Browser) -> None:
