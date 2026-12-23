@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import gc
 import pathlib
 import urllib.parse
@@ -1665,3 +1666,55 @@ async def test_send_raises_result_parse_error(browser: zd.Browser) -> None:
     with pytest.raises(ProtocolException, match="could not parse") as exc_info:
         await tab.send(get_missing_field(), timeout=5)
     assert isinstance(exc_info.value.__cause__, KeyError)
+
+
+@pytest.mark.parametrize("target", ["tab", "full page", "element"])
+async def test_screenshots_do_not_hang_in_a_background_tab(
+    browser: zd.Browser, target: str
+) -> None:
+    assert browser.connection is not None
+    for _ in range(3):
+        # a tab which was never shown
+        target_id = await browser.connection.send(
+            zd.cdp.target.create_target(sample_file("groceries.html"), background=True)
+        )
+        await browser.update_targets()
+        tab = next(t for t in browser.tabs if t.target_id == target_id)
+        element = await tab.select("li")
+
+        if target == "element":
+            screenshot = element.screenshot_b64("png")
+        else:
+            screenshot = tab.screenshot_b64("png", full_page=target == "full page")
+        data = await asyncio.wait_for(screenshot, 10)
+
+        assert base64.b64decode(data).startswith(b"\x89PNG")
+        await tab.close()
+
+
+async def test_screenshot_is_requested_once_if_answered_in_time(
+    browser: zd.Browser, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("zendriver.core.tab.SCREENSHOT_REPEAT_DELAYS", (10,))
+    tab = await browser.get(sample_file("groceries.html"))
+    await tab.bring_to_front()
+    methods: list[str] = []
+    send_transaction = tab._send_transaction
+
+    async def record(tx: Any) -> None:
+        methods.append(tx.method)
+        await send_transaction(tx)
+
+    monkeypatch.setattr(tab, "_send_transaction", record)
+
+    await tab.screenshot_b64()
+
+    assert methods.count("Page.captureScreenshot") == 1
+
+
+async def test_screenshot_raises_the_error_of_the_browser(browser: zd.Browser) -> None:
+    tab = await browser.get(sample_file("groceries.html"))
+    element = await tab.select("li")
+
+    with pytest.raises(ProtocolException, match="Page.captureScreenshot"):
+        await element.screenshot_b64("no-such-format")

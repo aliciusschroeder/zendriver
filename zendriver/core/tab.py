@@ -46,6 +46,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+SCREENSHOT_REPEAT_DELAYS = (0.5, 1, 2, 4)
+"""seconds to wait for a screenshot before each time the command is repeated"""
+
 _DOM_INVALIDATION_EVENTS = (
     cdp.dom.AttributeModified,
     cdp.dom.AttributeRemoved,
@@ -1942,17 +1945,50 @@ class Tab(Connection):
         elif format.lower() in ["png"]:
             format = "png"
 
-        data = await self.send(
-            cdp.page.capture_screenshot(
-                format_=format, capture_beyond_viewport=full_page
-            )
-        )
+        data = await self._capture_screenshot(format, full_page)
         if not data:
             raise ProtocolException(
                 "could not take screenshot. most possible cause is the page has not finished loading yet."
             )
 
         return data
+
+    async def _capture_screenshot(
+        self,
+        format: str,
+        capture_beyond_viewport: bool,
+        clip: cdp.page.Viewport | None = None,
+    ) -> str:
+        """
+        in a background tab, chrome often answers the command only once another one
+        follows. so repeat it when there is no answer, and return the first one.
+        repeated less and less often, since the page may also just be slow to capture
+        """
+        requests: set[asyncio.Task[str]] = set()
+        try:
+            for timeout in (*SCREENSHOT_REPEAT_DELAYS, None):
+                requests.add(
+                    asyncio.create_task(
+                        self.send(
+                            cdp.page.capture_screenshot(
+                                format,
+                                clip=clip,
+                                capture_beyond_viewport=capture_beyond_viewport,
+                            )
+                        )
+                    )
+                )
+                done, _ = await asyncio.wait(
+                    requests, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+                )
+                if done:
+                    break
+            return done.pop().result()
+        finally:
+            for request in requests:
+                request.cancel()
+            # also retrieves their errors, which asyncio would log otherwise
+            await asyncio.gather(*requests, return_exceptions=True)
 
     async def save_screenshot(
         self,
