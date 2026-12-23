@@ -29,6 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `Browser.stop(keep_browser_open=True)` only disconnects and leaves the browser running with all of its tabs, for a browser that `start()` connected to through `host` and `port`. By default, `stop()` still closes the browser
 - `Tab.evaluate()` can call a function with arguments: `tab.evaluate("(a, b) => a + b", args=[1, 2])`. Without `args`, it evaluates the expression as before
+- `Tab.evaluate(..., user_gesture=False)` runs a script without the page seeing a user activation. By default, scripts still run as a user gesture
+- `Config(emulate_focus=True)`, or `zendriver.start(emulate_focus=True)`, keeps background tabs running at full speed, so that several tabs can work in parallel. Without it, Chrome runs their timers at most once per second and stops their animation frames. Pages of the same site which are open at once could notice that all of them have the focus
 - `Tab.wait_for_function()` waits until javascript returns a truthy value, also across navigations, and returns that value
 - `Tab.add_init_script()` runs a script in every new document before the scripts of the page. Unlike sending `cdp.page.add_script_to_evaluate_on_new_document()` alone, it also enables the page domain, without which Chrome accepts the script but never runs it
 - `Tab.select()` and `Tab.select_all()` accept `visible=True` to skip hidden elements, for pages which keep a hidden copy of an element. `Element.is_visible()` checks a single element

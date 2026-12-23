@@ -460,7 +460,8 @@ class Browser:
         :param new_tab: open new tab
         :param new_window:  open new window. chrome slows down the timers of pages in background tabs and
             stops their animations. a page in a window of its own keeps running, unless the window is
-            minimized or, on windows and macos, completely covered by others
+            minimized or, on windows and macos, completely covered by others. see also ``emulate_focus``
+            of :py:class:`zendriver.Config`
         :param timeout: seconds to wait for the navigation to commit
         :return: Page
         :raises asyncio.TimeoutError: when the navigation does not commit in time
@@ -542,6 +543,7 @@ class Browser:
                 )
                 connection = await self._get_tab(target_id)
                 connection.browser = self
+                await self._emulate_focus(connection)
                 return connection
 
             if new_tab or new_window:
@@ -597,6 +599,14 @@ class Browser:
     async def _close_download_tab(self, connection: tab.Tab) -> None:
         await connection.close()
         raise _target_closed_error(connection.target_id)
+
+    async def _emulate_focus(self, connection: tab.Tab) -> None:
+        """
+        the settings of a tab are applied when a command is first sent to it, which
+        for a tab that was only opened may be long after it went to the background
+        """
+        if self.config.emulate_focus:
+            await connection.update_target()
 
     def _get_first_tab(self) -> tuple[tab.Tab, cdp.target.TargetID]:
         if not self.tabs:
@@ -799,6 +809,7 @@ class Browser:
         connection = await self._get_tab(target_id)
         if self._should_open_blank_tab(url):
             await connection.send(cdp.page.navigate(url))
+        await self._emulate_focus(connection)
         return connection
 
     async def start(self) -> Browser:

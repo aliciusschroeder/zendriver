@@ -1281,6 +1281,15 @@ async def test_select_visible_searches_frames(browser: zd.Browser) -> None:
     assert item.text == "visible"
 
 
+async def test_evaluate_user_gesture(browser: zd.Browser) -> None:
+    activated = "navigator.userActivation.hasBeenActive"
+    tab = await browser.get(html_url("<p>page</p>"))
+    await tab.wait_for_function("document.readyState === 'complete'")
+
+    assert await tab.evaluate(activated, user_gesture=False) is False
+    assert await tab.evaluate(activated) is True
+
+
 # records what a page can notice of zendriver, without any help of zendriver
 OBSERVING_PAGE = """
 <p id="hidden" style="display: none">hidden</p><p id="shown">shown</p>

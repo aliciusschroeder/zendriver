@@ -1096,6 +1096,7 @@ class Tab(Connection):
         return_by_value: bool = True,
         *,
         args: Sequence[JsonValue] | None = None,
+        user_gesture: bool = True,
     ) -> JsonValue:
         """
         evaluates javascript in the page and returns the result.
@@ -1112,11 +1113,16 @@ class Tab(Connection):
         :param return_by_value: when False, returns the deep serialized value instead of the plain one
         :param args: arguments to call the expression with, which then has to be a function. they are
             passed as JSON
+        :param user_gesture: whether to run the script as if the user had just interacted with the page,
+            which allows it to open popups, for example. the page can see this in
+            ``navigator.userActivation``, so set it to False to leave no such trace
         :raises ProtocolException: when the script throws an error
         """
         if args is not None:
             expression = _js_call(expression, args)
-        remote_object = await self._evaluate(expression, await_promise, return_by_value)
+        remote_object = await self._evaluate(
+            expression, await_promise, return_by_value, user_gesture
+        )
 
         if return_by_value:
             return cast(JsonValue, remote_object.value)
@@ -1132,7 +1138,7 @@ class Tab(Connection):
         expression: str,
         await_promise: bool,
         return_by_value: bool,
-        user_gesture: bool = True,
+        user_gesture: bool,
     ) -> cdp.runtime.RemoteObject:
         ser: cdp.runtime.SerializationOptions | None = None
         if not return_by_value:
